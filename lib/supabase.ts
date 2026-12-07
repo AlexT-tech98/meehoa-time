@@ -9,12 +9,15 @@ const metaEnv =
     ? (import.meta as MetaEnv).env
     : undefined;
 
+const processEnv =
+  typeof process !== 'undefined' && process.env ? process.env : undefined;
+
 const url =
-  process.env.NEXT_PUBLIC_SUPABASE_URL || metaEnv?.VITE_SUPABASE_URL || '';
+  processEnv?.NEXT_PUBLIC_SUPABASE_URL || metaEnv?.VITE_SUPABASE_URL || '';
 
 const key =
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-  process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+  processEnv?.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+  processEnv?.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
   metaEnv?.VITE_SUPABASE_ANON_KEY ||
   metaEnv?.VITE_SUPABASE_PUBLISHABLE_KEY ||
   '';

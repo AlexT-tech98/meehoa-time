@@ -1,6 +1,9 @@
-import { supabase, hasSupabase } from './supabase';
+/// <reference types="vite/client" />
 
-const AUTH_EMAIL_DOMAIN = 'auth.meehoasg.com';
+import { supabase, hasSupabase } from './supabase';
+import type { DbWageHistoryRow, MockAcceptanceAdapter } from './mock-acceptance-store';
+
+export type { DbWageHistoryRow, MockAcceptanceAdapter };
 
 export interface DbProfile {
   id: string;
@@ -97,15 +100,20 @@ export interface DbPayrollLine {
   overtime_minutes: number;
   pending_minutes: number;
   base_amount: number;
+  overtime_amount?: number;
   adjustment_amount: number;
   pending_amount: number;
   gross_amount: number;
   confidence: 'ready' | 'pending';
   is_locked: boolean;
+  snapshot_payroll_type?: 'hourly' | 'monthly' | null;
+  snapshot_rate?: number | null;
+  locked_at?: string | null;
 }
 
 export interface ApprovalItemData {
   id: string;
+  explanationId?: string;
   shiftId: string;
   employeeId: string;
   employeeName: string;
@@ -119,6 +127,18 @@ export interface ApprovalItemData {
   requestedPayable: string;
   proposedMinutes?: number;
   status: 'pending' | 'approved' | 'rejected';
+}
+
+export interface EmployeeExceptionItem {
+  id: string;
+  shiftId: string;
+  kind: string;
+  status: string;
+  minutes: number | null;
+  shiftStartsAt: string;
+  shiftEndsAt: string;
+  explanationStatus: string | null;
+  explanationMessage: string | null;
 }
 
 export interface ProvisionStaffInput {
@@ -139,12 +159,129 @@ export interface ProvisionStaffResult {
   temporaryPassword: string;
 }
 
+let injectedMockAdapter: MockAcceptanceAdapter | null = null;
+let cachedDevAdapter: MockAcceptanceAdapter | null = null;
+
+export function registerMockAdapter(adapter: MockAcceptanceAdapter | null): void {
+  injectedMockAdapter = adapter;
+}
+
+export function isMockAcceptanceEnabled(): boolean {
+  if (injectedMockAdapter) return true;
+  if (import.meta.env?.DEV && import.meta.env?.VITE_MOCK_ACCEPTANCE === '1') {
+    return true;
+  }
+  return false;
+}
+
+async function getMockAdapter(): Promise<MockAcceptanceAdapter | null> {
+  if (injectedMockAdapter) return injectedMockAdapter;
+  if (import.meta.env.DEV && import.meta.env.VITE_MOCK_ACCEPTANCE === '1') {
+    if (!cachedDevAdapter) {
+      const mod = await import('./mock-acceptance-store');
+      cachedDevAdapter = mod.createMockAdapter();
+    }
+    return cachedDevAdapter;
+  }
+  return null;
+}
+
 function normalizeLoginId(loginId: string) {
   return loginId.trim().toLowerCase();
 }
 
+export function loginIdToEmail(loginId: string): string {
+  const normalized = normalizeLoginId(loginId);
+  if (normalized.includes('@')) return normalized;
+  return `${normalized}@auth.meehoasg.com`;
+}
+
+export function monthBounds(date = new Date()): { startsOn: string; endsOn: string } {
+  const y = date.getFullYear();
+  const m = date.getMonth();
+  const start = new Date(y, m, 1);
+  const end = new Date(y, m + 1, 0);
+  const localIso = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return { startsOn: localIso(start), endsOn: localIso(end) };
+}
+
+const memoryPunchKeys = new Map<string, string>();
+
+function punchStorageKey(employeeId: string, shiftId: string, event: 'check_in' | 'check_out') {
+  return `meehoa_punch_key:${employeeId}:${shiftId}:${event}`;
+}
+
+export function getOrCreatePunchIdempotencyKey(
+  employeeId: string,
+  shiftId: string,
+  event: 'check_in' | 'check_out',
+): string {
+  const k = punchStorageKey(employeeId, shiftId, event);
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      const existing = window.localStorage.getItem(k);
+      if (existing) return existing;
+    } catch {
+      // ignore storage failure
+    }
+  }
+  const mem = memoryPunchKeys.get(k);
+  if (mem) return mem;
+
+  const generated =
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID()
+      : `punch-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+  memoryPunchKeys.set(k, generated);
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.setItem(k, generated);
+    } catch {
+      // ignore storage failure
+    }
+  }
+  return generated;
+}
+
+export function clearPunchIdempotencyKey(
+  employeeId: string,
+  shiftId: string,
+  event: 'check_in' | 'check_out',
+): void {
+  const k = punchStorageKey(employeeId, shiftId, event);
+  memoryPunchKeys.delete(k);
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.removeItem(k);
+    } catch {
+      // ignore storage failure
+    }
+  }
+}
+
+function isNetworkFailure(err: unknown): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  if (err instanceof TypeError) return true;
+  let msg = '';
+  if (err instanceof Error) {
+    msg = err.message;
+  } else if (typeof err === 'string') {
+    msg = err;
+  } else if (typeof err === 'object' && err !== null && 'message' in err) {
+    const rawMsg = (err as { message?: unknown }).message;
+    if (typeof rawMsg === 'string') msg = rawMsg;
+  }
+  return /failed to fetch|networkerror|load failed|network request failed|fetch failed|err_internet_disconnected/i.test(
+    msg,
+  );
+}
+
 // Auth helpers
 export async function getSession() {
+  const mock = await getMockAdapter();
+  if (mock) return mock.getSession();
   if (!hasSupabase || !supabase) return null;
   const { data, error } = await supabase.auth.getSession();
   if (error || !data.session) return null;
@@ -152,6 +289,8 @@ export async function getSession() {
 }
 
 export async function signIn(loginId: string, pass: string) {
+  const mock = await getMockAdapter();
+  if (mock) return mock.signIn(loginId, pass);
   if (!hasSupabase || !supabase) {
     throw new Error('Supabase chưa được cấu hình');
   }
@@ -182,12 +321,19 @@ export async function signIn(loginId: string, pass: string) {
 }
 
 export async function signOut() {
+  const mock = await getMockAdapter();
+  if (mock) {
+    mock.signOut();
+    return;
+  }
   if (!hasSupabase || !supabase) return;
   await supabase.auth.signOut();
 }
 
 // Profiles
 export async function fetchProfile(userId: string): Promise<DbProfile | null> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.fetchProfile(userId);
   if (!hasSupabase || !supabase) return null;
   const { data, error } = await supabase
     .from('profiles')
@@ -199,6 +345,8 @@ export async function fetchProfile(userId: string): Promise<DbProfile | null> {
 }
 
 export async function fetchStaffProfiles(): Promise<DbProfile[]> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.fetchStaffProfiles();
   if (!hasSupabase || !supabase) return [];
   const { data, error } = await supabase
     .from('profiles')
@@ -227,6 +375,8 @@ export async function updateStaffProfile(
   profileId: string,
   updates: Partial<DbProfile>,
 ): Promise<DbProfile | null> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.updateStaffProfile(profileId, updates);
   if (!hasSupabase || !supabase) return null;
 
   const current = await fetchProfile(profileId);
@@ -266,7 +416,8 @@ export async function updateStaffProfile(
       p_payroll_type: payrollType,
       p_hourly_rate: updates.hourly_rate ?? current.hourly_rate ?? 0,
       p_monthly_salary: updates.monthly_salary ?? current.monthly_salary ?? 0,
-      p_effective_date: updates.effective_date ?? current.effective_date ?? new Date().toISOString().slice(0, 10),
+      p_effective_date:
+        updates.effective_date ?? current.effective_date ?? new Date().toISOString().slice(0, 10),
       p_note: 'Điều chỉnh mức lương từ MEEHOA TIME',
     });
     if (error) {
@@ -282,6 +433,8 @@ export async function updateStaffProfile(
 export async function provisionStaff(
   staff: ProvisionStaffInput,
 ): Promise<ProvisionStaffResult> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.provisionStaff(staff);
   if (!hasSupabase || !supabase) throw new Error('Supabase client unavailable');
   const { data, error } = await supabase.functions.invoke('admin-staff', {
     body: { action: 'create', staff },
@@ -299,6 +452,22 @@ export async function bulkProvisionStaff(
   created: ProvisionStaffResult[];
   failed: Array<{ employeeCode: string; error: string }>;
 }> {
+  const mock = await getMockAdapter();
+  if (mock) {
+    const created: ProvisionStaffResult[] = [];
+    const failed: Array<{ employeeCode: string; error: string }> = [];
+    for (const item of staff) {
+      try {
+        created.push(mock.provisionStaff(item));
+      } catch (err) {
+        failed.push({
+          employeeCode: item.employeeCode,
+          error: err instanceof Error ? err.message : 'UNKNOWN_ERROR',
+        });
+      }
+    }
+    return { created, failed };
+  }
   if (!hasSupabase || !supabase) throw new Error('Supabase client unavailable');
   const { data, error } = await supabase.functions.invoke('admin-staff', {
     body: { action: 'bulk_create', staff },
@@ -309,6 +478,8 @@ export async function bulkProvisionStaff(
 }
 
 export async function resetStaffPassword(employeeCode: string) {
+  const mock = await getMockAdapter();
+  if (mock) return mock.resetStaffPassword(employeeCode);
   if (!hasSupabase || !supabase) throw new Error('Supabase client unavailable');
   const { data, error } = await supabase.functions.invoke('admin-staff', {
     body: { action: 'reset_password', employeeCode },
@@ -320,6 +491,8 @@ export async function resetStaffPassword(employeeCode: string) {
 
 // Locations & Settings
 export async function fetchShopLocation(): Promise<DbLocation | null> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.fetchShopLocation();
   if (!hasSupabase || !supabase) return null;
   const { data, error } = await supabase
     .from('locations')
@@ -334,6 +507,11 @@ export async function updateShopLocation(
   locationId: string,
   updates: Partial<DbLocation>,
 ): Promise<void> {
+  const mock = await getMockAdapter();
+  if (mock) {
+    mock.updateShopLocation(updates);
+    return;
+  }
   if (!hasSupabase || !supabase) return;
   const { error } = await supabase.from('locations').update(updates).eq('id', locationId);
   if (error) {
@@ -343,6 +521,8 @@ export async function updateShopLocation(
 }
 
 export async function fetchShopSettings(): Promise<DbSettings | null> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.fetchShopSettings();
   if (!hasSupabase || !supabase) return null;
   const { data, error } = await supabase.from('settings').select('*').limit(1);
   if (error || !data || data.length === 0) return null;
@@ -353,6 +533,11 @@ export async function updateShopSettings(
   organizationId: string,
   updates: Partial<DbSettings>,
 ): Promise<void> {
+  const mock = await getMockAdapter();
+  if (mock) {
+    mock.updateShopSettings(updates);
+    return;
+  }
   if (!hasSupabase || !supabase) return;
   const { error } = await supabase
     .from('settings')
@@ -364,10 +549,26 @@ export async function updateShopSettings(
   }
 }
 
+export async function fetchWageHistories(organizationId: string): Promise<DbWageHistoryRow[]> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.fetchWageHistories();
+  if (!hasSupabase || !supabase) return [];
+  const { data, error } = await supabase
+    .from('wage_histories')
+    .select('*')
+    .eq('organization_id', organizationId)
+    .order('created_at', { ascending: false })
+    .limit(50);
+  if (error || !data) return [];
+  return data as DbWageHistoryRow[];
+}
+
 // Attendance
 export async function fetchTodayAttendance(
   employeeId: string,
 ): Promise<DbAttendanceEvent[]> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.fetchTodayAttendance(employeeId);
   if (!hasSupabase || !supabase) return [];
   const startOfDay = new Date();
   startOfDay.setHours(0, 0, 0, 0);
@@ -383,47 +584,61 @@ export async function fetchTodayAttendance(
   return data as DbAttendanceEvent[];
 }
 
+export async function fetchAttendanceForShift(shiftId: string): Promise<DbAttendanceEvent[]> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.fetchAttendanceForShift(shiftId);
+  if (!hasSupabase || !supabase) return [];
+  const { data, error } = await supabase
+    .from('attendance_events')
+    .select('*')
+    .eq('shift_id', shiftId)
+    .order('occurred_at', { ascending: true });
+  if (error || !data) return [];
+  return data as DbAttendanceEvent[];
+}
+
 export async function fetchAttendanceShift(
   employeeId: string,
 ): Promise<DbShift | null> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.fetchAttendanceShift(employeeId);
   if (!hasSupabase || !supabase) return null;
 
-  const now = new Date();
-  const start = new Date(now);
-  start.setHours(0, 0, 0, 0);
-  const end = new Date(start);
-  end.setDate(end.getDate() + 1);
-  const windowStart = new Date(start);
-  windowStart.setDate(windowStart.getDate() - 1);
+  const nowMs = Date.now();
+  const minIso = new Date(nowMs - 18 * 3600 * 1000).toISOString();
+  const maxIso = new Date(nowMs + 18 * 3600 * 1000).toISOString();
 
   const { data, error } = await supabase
     .from('shifts')
     .select('*')
     .eq('employee_id', employeeId)
     .neq('status', 'cancelled')
-    .gte('starts_at', windowStart.toISOString())
-    .gte('ends_at', start.toISOString())
-    .lt('starts_at', end.toISOString())
+    .gte('ends_at', minIso)
+    .lte('starts_at', maxIso)
     .order('starts_at');
 
   if (error || !data || data.length === 0) return null;
   const shifts = data as DbShift[];
-  const inProgress = shifts.find((shift) => shift.status === 'in_progress');
+
+  const inProgress = shifts.find(
+    (shift) =>
+      shift.status === 'in_progress' &&
+      nowMs <= new Date(shift.ends_at).getTime() + 6 * 3600 * 1000,
+  );
   if (inProgress) return inProgress;
 
-  const nowMs = now.getTime();
-  const matching = shifts.find((shift) => {
-    const starts = new Date(shift.starts_at).getTime() - 3 * 60 * 60 * 1000;
-    const ends = new Date(shift.ends_at).getTime() + 3 * 60 * 60 * 1000;
+  const punchable = shifts.find((shift) => {
+    if (shift.status === 'completed' || shift.status === 'approved') return false;
+    const starts = new Date(shift.starts_at).getTime() - 2 * 3600 * 1000;
+    const ends = new Date(shift.ends_at).getTime() + 6 * 3600 * 1000;
     return nowMs >= starts && nowMs <= ends;
   });
-  if (matching) return matching;
+  if (punchable) return punchable;
 
   return (
-    shifts.find((shift) => {
-      const starts = new Date(shift.starts_at).getTime();
-      return starts >= start.getTime() && starts < end.getTime();
-    }) || null
+    shifts.find((shift) => new Date(shift.starts_at).getTime() >= nowMs) ||
+    shifts[shifts.length - 1] ||
+    null
   );
 }
 
@@ -440,10 +655,6 @@ export async function recordAttendance(event: {
   userAgent?: string;
   note?: string;
 }): Promise<DbAttendanceEvent> {
-  if (!hasSupabase || !supabase) {
-    throw new Error('Supabase client unavailable');
-  }
-
   const shift = event.shiftId
     ? ({ id: event.shiftId } as Pick<DbShift, 'id'>)
     : await fetchAttendanceShift(event.employeeId);
@@ -451,30 +662,74 @@ export async function recordAttendance(event: {
     throw new Error('NO_SCHEDULED_SHIFT');
   }
 
-  const idempotencyKey =
-    typeof crypto !== 'undefined' && 'randomUUID' in crypto
-      ? crypto.randomUUID()
-      : `punch-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+  const idempotencyKey = getOrCreatePunchIdempotencyKey(event.employeeId, shift.id, event.event);
 
-  const { data, error } = await supabase.rpc('capture_attendance', {
-    p_shift_id: shift.id,
-    p_event: event.event,
-    p_lat: event.lat,
-    p_lng: event.lng,
-    p_accuracy: event.accuracy,
-    p_idempotency_key: idempotencyKey,
-    p_client_time: new Date().toISOString(),
-    p_user_agent:
-      event.userAgent || (typeof navigator !== 'undefined' ? navigator.userAgent : null),
-    p_note: event.note || null,
-  });
-
-  if (error) {
-    console.error('capture_attendance RPC error:', error);
-    throw error;
+  const mock = await getMockAdapter();
+  if (mock) {
+    try {
+      const saved = mock.captureAttendance({
+        shiftId: shift.id,
+        event: event.event,
+        lat: event.lat,
+        lng: event.lng,
+        accuracy: event.accuracy,
+        idempotencyKey,
+        userAgent: event.userAgent,
+        note: event.note,
+      });
+      clearPunchIdempotencyKey(event.employeeId, shift.id, event.event);
+      return saved;
+    } catch (err) {
+      if (isNetworkFailure(err)) {
+        throw new Error(
+          'NETWORK_ERROR: Mất kết nối mạng, lượt chấm chưa được máy chủ xác nhận. Khi có mạng lại, bấm thử lại (không tạo lượt trùng).',
+        );
+      }
+      clearPunchIdempotencyKey(event.employeeId, shift.id, event.event);
+      throw err;
+    }
   }
-  if (!data) throw new Error('Không nhận được kết quả chấm công');
-  return data as DbAttendanceEvent;
+
+  if (!hasSupabase || !supabase) {
+    throw new Error('Supabase client unavailable');
+  }
+
+  try {
+    const { data, error } = await supabase.rpc('capture_attendance', {
+      p_shift_id: shift.id,
+      p_event: event.event,
+      p_lat: event.lat,
+      p_lng: event.lng,
+      p_accuracy: event.accuracy,
+      p_idempotency_key: idempotencyKey,
+      p_client_time: new Date().toISOString(),
+      p_user_agent:
+        event.userAgent || (typeof navigator !== 'undefined' ? navigator.userAgent : null),
+      p_note: event.note || null,
+    });
+
+    if (error) {
+      if (isNetworkFailure(error)) {
+        throw new Error(
+          'NETWORK_ERROR: Mất kết nối mạng, lượt chấm chưa được máy chủ xác nhận. Khi có mạng lại, bấm thử lại (không tạo lượt trùng).',
+        );
+      }
+      clearPunchIdempotencyKey(event.employeeId, shift.id, event.event);
+      throw error;
+    }
+    if (!data) {
+      throw new Error('Không nhận được kết quả chấm công');
+    }
+    clearPunchIdempotencyKey(event.employeeId, shift.id, event.event);
+    return data as DbAttendanceEvent;
+  } catch (err) {
+    if (isNetworkFailure(err)) {
+      throw new Error(
+        'NETWORK_ERROR: Mất kết nối mạng, lượt chấm chưa được máy chủ xác nhận. Khi có mạng lại, bấm thử lại (không tạo lượt trùng).',
+      );
+    }
+    throw err;
+  }
 }
 
 // Shifts & Scheduling
@@ -484,13 +739,16 @@ export async function fetchShiftsForRange(
   endIso: string,
   employeeId?: string,
 ): Promise<DbShift[]> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.fetchShiftsForRange(startIso, endIso, employeeId);
   if (!hasSupabase || !supabase) return [];
   let query = supabase
     .from('shifts')
     .select('*')
     .eq('organization_id', organizationId)
     .gte('starts_at', startIso)
-    .lte('ends_at', endIso)
+    .lte('starts_at', endIso)
+    .neq('status', 'cancelled')
     .order('starts_at');
 
   if (employeeId) query = query.eq('employee_id', employeeId);
@@ -513,26 +771,81 @@ export async function saveWeeklyShifts(
   rangeStartIso: string,
   rangeEndIso: string,
   affectedEmployeeIds: string[],
-): Promise<void> {
-  if (!hasSupabase || !supabase) return;
+): Promise<{ preservedCount: number }> {
+  const mock = await getMockAdapter();
+  if (mock) {
+    return mock.saveWeeklyShifts(
+      actorId,
+      shiftsToInsert,
+      rangeStartIso,
+      rangeEndIso,
+      affectedEmployeeIds,
+    );
+  }
+  if (!hasSupabase || !supabase) return { preservedCount: 0 };
 
   const location = await fetchShopLocation();
   if (!location) throw new Error('Chưa cấu hình chi nhánh chấm công');
 
-  for (const empId of affectedEmployeeIds) {
-    const { error: delError } = await supabase
-      .from('shifts')
-      .delete()
-      .eq('organization_id', organizationId)
-      .eq('employee_id', empId)
-      .gte('starts_at', rangeStartIso)
-      .lte('ends_at', rangeEndIso);
+  let preservedCount = 0;
+  const punchedKeys = new Set<string>();
 
-    if (delError) throw delError;
+  if (affectedEmployeeIds.length > 0) {
+    const { data: existingShifts, error: fetchErr } = await supabase
+      .from('shifts')
+      .select('id, employee_id, starts_at')
+      .eq('organization_id', organizationId)
+      .in('employee_id', affectedEmployeeIds)
+      .gte('starts_at', rangeStartIso)
+      .lte('starts_at', rangeEndIso);
+    if (fetchErr) throw fetchErr;
+
+    const existingList = (existingShifts || []) as Array<{
+      id: string;
+      employee_id: string;
+      starts_at: string;
+    }>;
+
+    if (existingList.length > 0) {
+      const existingIds = existingList.map((s) => s.id);
+      const { data: punchedRows, error: punchedErr } = await supabase
+        .from('attendance_events')
+        .select('shift_id')
+        .in('shift_id', existingIds);
+      if (punchedErr) throw punchedErr;
+
+      const punchedShiftIds = new Set(
+        ((punchedRows || []) as Array<{ shift_id: string | null }>)
+          .map((r) => r.shift_id)
+          .filter((id): id is string => Boolean(id)),
+      );
+
+      const unpunchedIds: string[] = [];
+      for (const s of existingList) {
+        if (punchedShiftIds.has(s.id)) {
+          preservedCount++;
+          punchedKeys.add(`${s.employee_id}::${new Date(s.starts_at).getTime()}`);
+        } else {
+          unpunchedIds.push(s.id);
+        }
+      }
+
+      if (unpunchedIds.length > 0) {
+        const { error: delError } = await supabase
+          .from('shifts')
+          .delete()
+          .in('id', unpunchedIds);
+        if (delError) throw delError;
+      }
+    }
   }
 
-  if (shiftsToInsert.length > 0) {
-    const payload = shiftsToInsert.map((s) => ({
+  const filteredInserts = shiftsToInsert.filter(
+    (s) => !punchedKeys.has(`${s.employee_id}::${new Date(s.starts_at).getTime()}`),
+  );
+
+  if (filteredInserts.length > 0) {
+    const payload = filteredInserts.map((s) => ({
       organization_id: organizationId,
       employee_id: s.employee_id,
       location_id: s.location_id || location.id,
@@ -552,16 +865,100 @@ export async function saveWeeklyShifts(
   }
 
   await logAudit(organizationId, actorId, 'save_schedule', 'shifts', organizationId, {
-    count: shiftsToInsert.length,
+    count: filteredInserts.length,
+    preservedCount,
     rangeStart: rangeStartIso,
     rangeEnd: rangeEndIso,
   });
+
+  return { preservedCount };
 }
 
-// Approvals
+// Exceptions, Explanations & Approvals
+export async function fetchMyExceptions(employeeId: string): Promise<EmployeeExceptionItem[]> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.fetchMyExceptions(employeeId);
+  if (!hasSupabase || !supabase) return [];
+
+  const { data: excs, error } = await supabase
+    .from('attendance_exceptions')
+    .select('id, shift_id, kind, status, minutes, shifts(starts_at, ends_at)')
+    .eq('employee_id', employeeId)
+    .in('status', ['open', 'submitted'])
+    .neq('kind', 'unscheduled_overtime')
+    .order('detected_at', { ascending: false });
+  if (error || !excs) return [];
+
+  const excIds = excs.map((e) => e.id as string);
+  const explMap = new Map<string, { status: string; message: string }>();
+  if (excIds.length > 0) {
+    const { data: expls } = await supabase
+      .from('explanations')
+      .select('exception_id, status, message')
+      .in('exception_id', excIds)
+      .order('submitted_at', { ascending: false });
+    for (const ex of expls || []) {
+      const k = ex.exception_id as string;
+      if (!explMap.has(k)) {
+        explMap.set(k, { status: ex.status as string, message: ex.message as string });
+      }
+    }
+  }
+
+  return excs.map((exc) => {
+    const sh = exc.shifts as { starts_at?: string; ends_at?: string } | null;
+    const expl = explMap.get(exc.id as string);
+    return {
+      id: exc.id as string,
+      shiftId: exc.shift_id as string,
+      kind: exc.kind as string,
+      status: exc.status as string,
+      minutes: (exc.minutes as number | null) ?? null,
+      shiftStartsAt: sh?.starts_at || '',
+      shiftEndsAt: sh?.ends_at || '',
+      explanationStatus: expl?.status ?? null,
+      explanationMessage: expl?.message ?? null,
+    };
+  });
+}
+
+export async function submitExplanation(input: {
+  organizationId: string;
+  exceptionId: string;
+  employeeId: string;
+  message: string;
+  proposedStart?: string | null;
+  proposedEnd?: string | null;
+}): Promise<void> {
+  const mock = await getMockAdapter();
+  if (mock) {
+    mock.submitExplanation({
+      exceptionId: input.exceptionId,
+      employeeId: input.employeeId,
+      message: input.message,
+      proposedStart: input.proposedStart,
+      proposedEnd: input.proposedEnd,
+    });
+    return;
+  }
+  if (!hasSupabase || !supabase) throw new Error('Supabase client unavailable');
+  const { error } = await supabase.from('explanations').insert({
+    organization_id: input.organizationId,
+    exception_id: input.exceptionId,
+    employee_id: input.employeeId,
+    message: input.message.trim(),
+    proposed_start: input.proposedStart || null,
+    proposed_end: input.proposedEnd || null,
+    status: 'submitted',
+  });
+  if (error) throw error;
+}
+
 export async function fetchPendingApprovals(
   organizationId: string,
 ): Promise<ApprovalItemData[]> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.fetchPendingApprovals();
   if (!hasSupabase || !supabase) return [];
 
   const items: ApprovalItemData[] = [];
@@ -603,12 +1000,31 @@ export async function fetchPendingApprovals(
     .from('attendance_exceptions')
     .select('*, profiles(full_name), shifts(starts_at, ends_at)')
     .eq('organization_id', organizationId)
+    .neq('kind', 'unscheduled_overtime')
     .order('detected_at', { ascending: false });
+
+  const excIds = (excs || []).map((e) => e.id as string);
+  const explMap = new Map<string, { id: string; message: string }>();
+  if (excIds.length > 0) {
+    const { data: expls } = await supabase
+      .from('explanations')
+      .select('id, exception_id, message, status')
+      .in('exception_id', excIds)
+      .in('status', ['open', 'submitted'])
+      .order('submitted_at', { ascending: false });
+    for (const expl of expls || []) {
+      const k = expl.exception_id as string;
+      if (!explMap.has(k)) {
+        explMap.set(k, { id: expl.id as string, message: expl.message as string });
+      }
+    }
+  }
 
   if (excs) {
     for (const exc of excs) {
       const shift = exc.shifts as { starts_at?: string; ends_at?: string } | null;
       const profile = exc.profiles as { full_name?: string } | null;
+      const expl = explMap.get(exc.id as string);
       const sStart = shift?.starts_at ? new Date(shift.starts_at) : new Date();
       const sEnd = shift?.ends_at ? new Date(shift.ends_at) : new Date();
       const typeLabel =
@@ -623,6 +1039,7 @@ export async function fetchPendingApprovals(
                 : 'Chưa đủ lượt chấm';
       items.push({
         id: exc.id,
+        explanationId: expl?.id,
         shiftId: exc.shift_id,
         employeeId: exc.employee_id,
         employeeName: profile?.full_name || 'Nhân viên',
@@ -631,10 +1048,13 @@ export async function fetchPendingApprovals(
         dateStr: sStart.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' }),
         shiftTime: `${sStart.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}–${sEnd.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}`,
         evidence: exc.minutes ? `${exc.minutes} phút` : 'Hệ thống phát hiện',
-        reason: 'Hệ thống tự động phát hiện',
-        requestedPayable: 'Cần xem xét',
+        reason: expl ? expl.message : 'Hệ thống tự động phát hiện',
+        requestedPayable: expl ? 'Khôi phục công theo giải trình' : 'Cần xem xét',
         proposedMinutes: exc.minutes || 0,
-        status: exc.status === 'open' ? 'pending' : (exc.status as 'approved' | 'rejected'),
+        status:
+          exc.status === 'open' || exc.status === 'submitted'
+            ? 'pending'
+            : (exc.status as 'approved' | 'rejected'),
       });
     }
   }
@@ -648,6 +1068,11 @@ export async function reviewApproval(
   actorId: string,
   organizationId: string,
 ): Promise<void> {
+  const mock = await getMockAdapter();
+  if (mock) {
+    mock.reviewApproval(item, approved);
+    return;
+  }
   if (!hasSupabase || !supabase) return;
 
   if (item.kind === 'overtime') {
@@ -656,6 +1081,17 @@ export async function reviewApproval(
       p_decision: approved ? 'approved' : 'rejected',
       p_approved_minutes: approved ? item.proposedMinutes || 0 : 0,
       p_note: approved ? 'Duyệt từ MEEHOA TIME' : 'Từ chối từ MEEHOA TIME',
+    });
+    if (error) throw error;
+  } else if (item.explanationId) {
+    const { error } = await supabase.rpc('review_explanation', {
+      p_explanation_id: item.explanationId,
+      p_decision: approved ? 'approved' : 'rejected',
+      p_payable_start: null,
+      p_payable_end: null,
+      p_review_note: approved
+        ? 'Duyệt giải trình từ MEEHOA TIME'
+        : 'Từ chối giải trình từ MEEHOA TIME',
     });
     if (error) throw error;
   } else {
@@ -679,6 +1115,8 @@ export async function reviewApproval(
 export async function refreshPayrollPeriod(
   periodId?: string | null,
 ): Promise<DbPayrollPeriod | null> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.refreshPayrollPeriod(periodId);
   if (!hasSupabase || !supabase) return null;
   const { data, error } = await supabase.rpc('refresh_payroll_period', {
     p_period_id: periodId || null,
@@ -690,6 +1128,8 @@ export async function refreshPayrollPeriod(
 export async function fetchCurrentPayrollPeriod(
   organizationId: string,
 ): Promise<DbPayrollPeriod | null> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.fetchCurrentPayrollPeriod();
   if (!hasSupabase || !supabase) return null;
   const { data, error } = await supabase
     .from('payroll_periods')
@@ -703,6 +1143,8 @@ export async function fetchCurrentPayrollPeriod(
 }
 
 export async function fetchPayrollLines(periodId: string): Promise<DbPayrollLine[]> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.fetchPayrollLines(periodId);
   if (!hasSupabase || !supabase) return [];
   const { data, error } = await supabase
     .from('payroll_lines')
@@ -713,12 +1155,15 @@ export async function fetchPayrollLines(periodId: string): Promise<DbPayrollLine
   return (data || []) as DbPayrollLine[];
 }
 
-export async function lockPayroll(periodId: string): Promise<void> {
-  if (!hasSupabase || !supabase) return;
-  const { error } = await supabase.rpc('lock_payroll_period', {
+export async function lockPayroll(periodId: string): Promise<DbPayrollPeriod | null> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.lockPayroll(periodId);
+  if (!hasSupabase || !supabase) return null;
+  const { data, error } = await supabase.rpc('lock_payroll_period', {
     p_period_id: periodId,
   });
   if (error) throw error;
+  return (data as DbPayrollPeriod | null) || null;
 }
 
 // Audit Log helper
@@ -730,6 +1175,7 @@ export async function logAudit(
   entityId: string,
   metadata?: Record<string, unknown>,
 ): Promise<void> {
+  if (isMockAcceptanceEnabled()) return;
   if (!hasSupabase || !supabase) return;
   try {
     await supabase.from('audit_logs').insert({

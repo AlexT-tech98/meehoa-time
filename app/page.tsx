@@ -42,23 +42,29 @@ import {
   updateShopLocation,
   fetchShopSettings,
   updateShopSettings,
-  fetchTodayAttendance,
+  fetchAttendanceForShift,
   fetchAttendanceShift,
   recordAttendance,
   fetchShiftsForRange,
   saveWeeklyShifts,
+  fetchMyExceptions,
+  submitExplanation,
   fetchPendingApprovals,
   reviewApproval,
   fetchCurrentPayrollPeriod,
   fetchPayrollLines,
   refreshPayrollPeriod,
   lockPayroll,
+  fetchWageHistories,
+  isMockAcceptanceEnabled,
   provisionStaff,
   bulkProvisionStaff,
   resetStaffPassword,
   ApprovalItemData,
   DbPayrollLine,
+  DbPayrollPeriod,
   DbProfile,
+  EmployeeExceptionItem,
 } from '@/lib/data-service';
 
 // ==============================================================================
@@ -102,6 +108,7 @@ export interface ShopSettingsConfig {
   lng: number;
   radius: number;
   graceMinutes: number;
+  maxGpsAccuracy: number;
   roundingMinutes: number;
   requireGeofence: boolean;
   requireOtApproval: boolean;
@@ -124,6 +131,25 @@ export interface WageHistoryRecord {
 const formatMoney = (val: number) =>
   new Intl.NumberFormat('vi-VN').format(Math.round(val)) + 'đ';
 
+const formatHours = (minutes: number) =>
+  `${Math.round((minutes / 60) * 10) / 10}h`;
+
+function localDateIso(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function formatShiftRange(startsAt: string, endsAt: string): string {
+  const start = new Date(startsAt);
+  const end = new Date(endsAt);
+  const sTime = start.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+  const eTime = end.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+  const overnight = localDateIso(end) !== localDateIso(start);
+  return overnight ? `${sTime} — ${eTime} (+1 ngày)` : `${sTime} — ${eTime}`;
+}
+
 const SHOP_COORDINATES = { lat: 10.7932193, lng: 106.7037517 }; // Meehoasg - Tiệm Hoa Tươi Bình Thạnh
 
 function mapDbProfileToUser(
@@ -140,10 +166,10 @@ function mapDbProfileToUser(
     phone: p.phone || '',
     role: p.role,
     payrollType: p.payroll_type,
-    hourlyRate: Number(p.hourly_rate) || 25000,
-    monthlySalary: Number(p.monthly_salary) || 0,
+    hourlyRate: Number(p.hourly_rate ?? 0),
+    monthlySalary: Number(p.monthly_salary ?? 0),
     allowance: 0,
-    effectiveDate: p.effective_date || '2026-09-01',
+    effectiveDate: p.effective_date || localDateIso(new Date()),
     locationName,
   };
 }
@@ -155,13 +181,13 @@ function getWeekDays(referenceDate: Date = new Date()) {
   const monday = new Date(current.setDate(diff));
 
   const days = [];
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = localDateIso(new Date());
   const dayNames = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
 
   for (let i = 0; i < 7; i++) {
     const d = new Date(monday);
     d.setDate(monday.getDate() + i);
-    const iso = d.toISOString().slice(0, 10);
+    const iso = localDateIso(d);
     const [, month, dt] = iso.split('-');
     days.push({
       short: dayNames[i],
@@ -347,6 +373,7 @@ export default function Home() {
     lng: SHOP_COORDINATES.lng,
     radius: 120,
     graceMinutes: 5,
+    maxGpsAccuracy: 150,
     roundingMinutes: 0,
     requireGeofence: true,
     requireOtApproval: true,
@@ -365,11 +392,11 @@ export default function Home() {
 
   const [scheduleGrid, setScheduleGrid] = useState<Record<string, string[]>>({});
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
+  const [currentPeriod, setCurrentPeriod] = useState<DbPayrollPeriod | null>(null);
   const [payrollLocked, setPayrollLocked] = useState(false);
   const [payrollLines, setPayrollLines] = useState<DbPayrollLine[]>([]);
 
   const checkAuthAndLoad = useCallback(async () => {
-    
     const session = await getSession();
     if (session?.user) {
       const prof = await fetchProfile(session.user.id);
@@ -390,6 +417,7 @@ export default function Home() {
           setShopSettings((prev) => ({
             ...prev,
             graceMinutes: st.grace_minutes,
+            maxGpsAccuracy: st.max_gps_accuracy_meters || 150,
             roundingMinutes: st.rounding_minutes,
             requireGeofence: st.require_geofence,
             requireOtApproval: st.require_ot_approval,
@@ -412,13 +440,29 @@ export default function Home() {
           setApprovals(approvalsData);
 
           const period = await refreshPayrollPeriod();
-          setPayrollLocked(period?.status === 'locked');
+          setCurrentPeriod(period);
+          setPayrollLocked(period?.status === 'locked' || period?.status === 'paid');
           if (period) setPayrollLines(await fetchPayrollLines(period.id));
+
+          const histories = await fetchWageHistories(prof.organization_id);
+          const nameById = new Map(mappedStaff.map((s) => [s.id, s.name]));
+          setWageHistories(
+            histories.map((h) => ({
+              id: h.id,
+              employeeName: nameById.get(h.employee_id) || 'Nhân viên',
+              payrollType: h.payroll_type,
+              rate: h.payroll_type === 'hourly' ? Number(h.hourly_rate) : Number(h.monthly_salary),
+              effectiveDate: h.effective_date,
+              note: h.note || 'Điều chỉnh mức lương',
+              createdAt: h.created_at.slice(0, 10),
+            })),
+          );
           setTab('overview');
         } else {
           setStaffList([user]);
           const period = await fetchCurrentPayrollPeriod(prof.organization_id);
-          setPayrollLocked(period?.status === 'locked');
+          setCurrentPeriod(period);
+          setPayrollLocked(period?.status === 'locked' || period?.status === 'paid');
           if (period) setPayrollLines(await fetchPayrollLines(period.id));
           setTab('checkin');
         }
@@ -481,7 +525,7 @@ export default function Home() {
         if (!member) continue;
         const shiftStart = new Date(s.starts_at);
         const shiftEnd = new Date(s.ends_at);
-        const shiftIso = s.starts_at.slice(0, 10);
+        const shiftIso = localDateIso(shiftStart);
         const dayIdx = weekDays.findIndex((d) => d.iso === shiftIso);
         if (dayIdx >= 0 && dayIdx < 7) {
           const sH = String(shiftStart.getHours()).padStart(2, '0');
@@ -535,12 +579,18 @@ export default function Home() {
     return () => clearTimeout(t);
   }, [toast]);
 
+  const isActiveManager =
+    activeUser?.role === 'owner' || activeUser?.role === 'admin';
+  const visiblePayrollLines = isActiveManager
+    ? payrollLines
+    : payrollLines.filter((line) => line.employee_id === activeUser?.id);
+
   const pendingApprovalsCount = approvals.filter((a) => a.status === 'pending').length;
-  const pendingAmount = payrollLines.reduce(
+  const pendingAmount = visiblePayrollLines.reduce(
     (sum, line) => sum + Number(line.pending_amount || 0),
     0,
   );
-  const confirmedFund = payrollLines.reduce(
+  const confirmedFund = visiblePayrollLines.reduce(
     (sum, line) => sum + Number(line.gross_amount || 0),
     0,
   );
@@ -560,6 +610,8 @@ export default function Home() {
       const updated = await fetchPendingApprovals(activeUser.organizationId);
       setApprovals(updated);
       const period = await refreshPayrollPeriod();
+      setCurrentPeriod(period);
+      setPayrollLocked(period?.status === 'locked' || period?.status === 'paid');
       if (period) setPayrollLines(await fetchPayrollLines(period.id));
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Lỗi xử lý duyệt';
@@ -602,8 +654,18 @@ export default function Home() {
             const parts = shiftStr.split('–');
             if (parts.length === 2) {
               const dayIso = weekDays[dayIndex].iso;
-              const starts_at = `${dayIso}T${parts[0].trim()}:00+07:00`;
-              const ends_at = `${dayIso}T${parts[1].trim()}:00+07:00`;
+              const sTrim = parts[0].trim();
+              const eTrim = parts[1].trim();
+              const [sH, sM] = sTrim.split(':').map(Number);
+              const [eH, eM] = eTrim.split(':').map(Number);
+              let endDayIso = dayIso;
+              if (eH * 60 + (eM || 0) <= sH * 60 + (sM || 0)) {
+                const nextDay = new Date(`${dayIso}T12:00:00+07:00`);
+                nextDay.setDate(nextDay.getDate() + 1);
+                endDayIso = localDateIso(nextDay);
+              }
+              const starts_at = `${dayIso}T${sTrim}:00+07:00`;
+              const ends_at = `${endDayIso}T${eTrim}:00+07:00`;
               shiftsToInsert.push({
                 employee_id: member.id,
                 location_id: null,
@@ -619,7 +681,7 @@ export default function Home() {
       const rangeStartIso = `${weekDays[0].iso}T00:00:00+07:00`;
       const rangeEndIso = `${weekDays[6].iso}T23:59:59+07:00`;
 
-      await saveWeeklyShifts(
+      const { preservedCount } = await saveWeeklyShifts(
         activeUser.organizationId,
         activeUser.id,
         shiftsToInsert,
@@ -628,7 +690,11 @@ export default function Home() {
         affectedEmployeeIds,
       );
 
-      setToast(`Đã lưu ${shiftsToInsert.length} ca làm việc vào Supabase`);
+      setToast(
+        preservedCount > 0
+          ? `Đã lưu lịch (${preservedCount} ca đã chấm công được giữ nguyên)`
+          : `Đã lưu ${shiftsToInsert.length} ca làm việc vào Supabase`,
+      );
     } catch (err: unknown) {
       console.error('Failed to save shifts:', err);
       const msg = err instanceof Error ? err.message : 'Lỗi khi lưu ca';
@@ -641,7 +707,8 @@ export default function Home() {
     try {
       const period = await fetchCurrentPayrollPeriod(activeUser.organizationId);
       if (!period) throw new Error('Chưa có kỳ lương để khóa');
-      await lockPayroll(period.id);
+      const locked = await lockPayroll(period.id);
+      if (locked) setCurrentPeriod(locked);
       setPayrollLines(await fetchPayrollLines(period.id));
       setPayrollLocked(true);
       setToast('Đã khóa snapshot bảng lương tháng này vào Supabase');
@@ -663,7 +730,7 @@ export default function Home() {
         standard_monthly_days: newSettings.standardMonthlyDays,
         standard_daily_hours: newSettings.standardDailyHours,
         rounding_minutes: newSettings.roundingMinutes,
-        max_gps_accuracy_meters: 150,
+        max_gps_accuracy_meters: newSettings.maxGpsAccuracy,
       });
       const loc = await fetchShopLocation();
       if (loc) {
@@ -891,8 +958,16 @@ export default function Home() {
           </div>
           <div className="flex items-center gap-2">
             <div className="flex items-center gap-2 rounded-full border bg-card px-3 py-1.5 text-xs font-semibold shadow-xs">
-              <span className="size-2 rounded-full bg-emerald-500 animate-pulse" />
-              <span>Supabase Cloud (Singapore)</span>
+              <span
+                className={`size-2 rounded-full animate-pulse ${
+                  isMockAcceptanceEnabled() ? 'bg-amber-500' : 'bg-emerald-500'
+                }`}
+              />
+              <span>
+                {isMockAcceptanceEnabled()
+                  ? 'Thử nghiệm dữ liệu giả (Mock)'
+                  : 'Supabase Cloud (Singapore)'}
+              </span>
             </div>
           </div>
         </div>
@@ -904,6 +979,7 @@ export default function Home() {
             pendingCount={pendingApprovalsCount}
             staff={staffList}
             grid={scheduleGrid}
+            storeName={shopSettings.storeName}
             onNavigate={setTab}
           />
         )}
@@ -928,9 +1004,8 @@ export default function Home() {
         {tab === 'payroll' && (
           <PayrollTab
             staff={staffList}
-            lines={payrollLines}
-            fund={confirmedFund}
-            pending={pendingAmount}
+            lines={visiblePayrollLines}
+            period={currentPeriod}
             isLocked={payrollLocked}
             onLock={handleLockPayroll}
             isManager={isManager}
@@ -942,12 +1017,30 @@ export default function Home() {
           <CheckinTab
             activeUser={activeUser}
             shopSettings={shopSettings}
-            onPunchRecorded={(ev) => {
+            onPunchRecorded={async (ev) => {
               setToast(
                 ev === 'check_in'
-                  ? 'Check-in GPS thành công! Chúc bạn ca làm việc vui vẻ.'
-                  : 'Check-out GPS thành công! Hệ thống đã ghi nhận giờ làm.',
+                  ? 'Check-in GPS đã xác nhận trên máy chủ.'
+                  : 'Check-out GPS đã xác nhận trên máy chủ.',
               );
+              if (activeUser.organizationId) {
+                if (isManager) {
+                  setApprovals(await fetchPendingApprovals(activeUser.organizationId));
+                  const period = await refreshPayrollPeriod();
+                  setCurrentPeriod(period);
+                  if (period) setPayrollLines(await fetchPayrollLines(period.id));
+                } else {
+                  const period = await fetchCurrentPayrollPeriod(activeUser.organizationId);
+                  setCurrentPeriod(period);
+                  if (period) setPayrollLines(await fetchPayrollLines(period.id));
+                }
+              }
+            }}
+            onExceptionSubmitted={async () => {
+              setToast('Đã gửi giải trình cho quản lý duyệt (giờ chấm gốc giữ nguyên)');
+              if (isManager && activeUser.organizationId) {
+                setApprovals(await fetchPendingApprovals(activeUser.organizationId));
+              }
             }}
           />
         )}
@@ -1006,9 +1099,9 @@ export default function Home() {
       </nav>
 
       {toast && (
-        <output className="fixed bottom-20 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 whitespace-nowrap rounded-full bg-[#17231d] px-4 py-2.5 text-xs font-semibold text-white shadow-xl sm:bottom-8">
-          <CheckCircle2 className="size-4 text-emerald-400" />
-          {toast}
+        <output className="fixed bottom-20 left-1/2 z-50 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-2 rounded-2xl bg-[#17231d] px-4 py-2.5 text-center text-xs font-semibold text-white shadow-xl sm:bottom-8 sm:rounded-full sm:whitespace-nowrap">
+          <CheckCircle2 className="size-4 shrink-0 text-emerald-400" />
+          <span>{toast}</span>
         </output>
       )}
 
@@ -1098,6 +1191,7 @@ function OverviewTab({
   pendingCount,
   staff: _staff,
   grid,
+  storeName,
   onNavigate,
 }: {
   fund: number;
@@ -1105,6 +1199,7 @@ function OverviewTab({
   pendingCount: number;
   staff: UserProfile[];
   grid: Record<string, string[]>;
+  storeName: string;
   onNavigate: (t: Tab) => void;
 }) {
   const totalShiftsThisWeek = Object.values(grid).flat().filter((s) => s && s !== 'OFF').length;
@@ -1124,7 +1219,7 @@ function OverviewTab({
       todayShiftsList.push({
         name,
         shift: todayShift,
-        location: 'Meehoasg - Tiệm Hoa Tươi Bình Thạnh',
+        location: storeName,
       });
       const parts = todayShift.split('–');
       if (parts.length === 2) {
@@ -1132,7 +1227,8 @@ function OverviewTab({
         const [eH, eM] = parts[1].split(':').map(Number);
         const startMin = sH * 60 + (sM || 0);
         const endMin = eH * 60 + (eM || 0);
-        if (currentMin >= startMin && currentMin <= endMin) {
+        const isOvernight = endMin <= startMin;
+        if (isOvernight ? currentMin >= startMin || currentMin <= endMin : currentMin >= startMin && currentMin <= endMin) {
           activeWorkingCount++;
         }
       }
@@ -1297,7 +1393,7 @@ function ScheduleTab({
     { label: 'Chiều (12:00–16:00)', val: '12:00–16:00' },
     { label: 'Tối (16:00–21:30)', val: '16:00–21:30' },
     { label: 'Hành chính (08:00–16:00)', val: '08:00–16:00' },
-    { label: 'Nguyên ngày (11:30–21:30)', val: '11:30–21:30' },
+    { label: 'Ca đêm (22:00–02:00)', val: '22:00–02:00' },
     { label: 'OFF (Nghỉ)', val: 'OFF' },
   ];
 
@@ -1324,7 +1420,8 @@ function ScheduleTab({
     if (parts.length !== 2) return 4;
     const [startH, startM] = parts[0].split(':').map(Number);
     const [endH, endM] = parts[1].split(':').map(Number);
-    const diffMin = endH * 60 + (endM || 0) - (startH * 60 + (startM || 0));
+    let diffMin = endH * 60 + (endM || 0) - (startH * 60 + (startM || 0));
+    if (diffMin <= 0) diffMin += 24 * 60;
     return Math.max(0, Math.round((diffMin / 60) * 10) / 10);
   };
 
@@ -1788,8 +1885,7 @@ function ApprovalsTab({
 function PayrollTab({
   staff,
   lines,
-  fund,
-  pending,
+  period,
   isLocked,
   onLock,
   isManager,
@@ -1797,8 +1893,7 @@ function PayrollTab({
 }: {
   staff: UserProfile[];
   lines: DbPayrollLine[];
-  fund: number;
-  pending: number;
+  period: DbPayrollPeriod | null;
   isLocked: boolean;
   onLock: () => void;
   isManager: boolean;
@@ -1807,15 +1902,28 @@ function PayrollTab({
   const displayStaff = isManager
     ? staff
     : staff.filter((s) => s.id === activeUser.id);
-  const hasPending = pending > 0 || lines.some((line) => line.confidence === 'pending');
+  const displayLines = isManager
+    ? lines
+    : lines.filter((line) => line.employee_id === activeUser.id);
+
+  const visibleFund = displayLines.reduce((sum, l) => sum + Number(l.gross_amount || 0), 0);
+  const visiblePending = displayLines.reduce((sum, l) => sum + Number(l.pending_amount || 0), 0);
+  const hasPending =
+    visiblePending > 0 || displayLines.some((line) => line.confidence === 'pending');
+
+  const periodLabel = period
+    ? `Kỳ lương ${period.starts_on} → ${period.ends_on}`
+    : 'Chi tiết bảng lương kỳ hiện tại';
 
   return (
     <>
       <div className="grid gap-3 sm:grid-cols-3">
         <div className="rounded-2xl border bg-card p-5 shadow-2xs">
-          <p className="text-xs text-muted-foreground">Payable đã xác nhận</p>
+          <p className="text-xs text-muted-foreground">
+            {isManager ? 'Payable đã xác nhận' : 'Lương đã xác nhận của bạn'}
+          </p>
           <p className="mt-2 text-2xl font-bold text-emerald-700">
-            {formatMoney(fund)}
+            {formatMoney(visibleFund)}
           </p>
         </div>
 
@@ -1824,7 +1932,7 @@ function PayrollTab({
             Tiền công Pending (Đang giữ)
           </p>
           <p className="mt-2 text-2xl font-bold text-amber-600">
-            {formatMoney(pending)}
+            {formatMoney(visiblePending)}
           </p>
         </div>
 
@@ -1842,7 +1950,7 @@ function PayrollTab({
 
       <section className="mt-6 overflow-hidden rounded-[24px] border bg-card shadow-2xs">
         <div className="border-b p-5">
-          <p className="eyebrow">Chi tiết bảng lương tháng hiện tại</p>
+          <p className="eyebrow">{periodLabel}</p>
           <h2 className="mt-1 text-xl font-bold">
             {isManager
               ? 'Toàn bộ nhân sự MEEHOA'
@@ -1852,11 +1960,24 @@ function PayrollTab({
 
         <div>
           {displayStaff.map((p, i) => {
-            const isHourly = p.payrollType === 'hourly';
-            const line = lines.find((item) => item.employee_id === p.id);
-            const payableHours = Math.round(
-              (((line?.regular_minutes || 0) + (line?.overtime_minutes || 0)) / 60) * 10,
-            ) / 10;
+            const line = displayLines.find((item) => item.employee_id === p.id);
+            const effectiveType =
+              isLocked && line?.snapshot_payroll_type ? line.snapshot_payroll_type : p.payrollType;
+            const isHourly = effectiveType === 'hourly';
+            const effectiveRate =
+              isLocked && line?.snapshot_rate != null
+                ? Number(line.snapshot_rate)
+                : isHourly
+                  ? p.hourlyRate
+                  : p.monthlySalary;
+
+            const regularMinutes = line?.regular_minutes || 0;
+            const overtimeMinutes = line?.overtime_minutes || 0;
+            const pendingMinutes = line?.pending_minutes || 0;
+            const overtimeAmount = Number(line?.overtime_amount || 0);
+            const regularAmount = Math.max(0, Number(line?.base_amount || 0) - overtimeAmount);
+            const adjustmentAmount = Number(line?.adjustment_amount || 0);
+            const pendingAmountLine = Number(line?.pending_amount || 0);
             const gross = Number(line?.gross_amount || 0);
 
             return (
@@ -1864,27 +1985,48 @@ function PayrollTab({
                 key={p.id}
                 className={`flex flex-wrap items-center justify-between gap-3 p-4 sm:px-6 ${i ? 'border-t' : ''}`}
               >
-                <div className="flex items-center gap-3">
+                <div className="flex items-start gap-3">
                   <div className="grid size-11 shrink-0 place-items-center rounded-full bg-secondary text-xs font-bold text-primary">
                     {p.initials}
                   </div>
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <p className="font-bold text-sm text-foreground">
                         {p.name}
                       </p>
                       <span className="rounded-md bg-secondary px-2 py-0.5 text-[10px] font-bold text-primary">
                         {isHourly
-                          ? `Lương giờ (${formatMoney(p.hourlyRate)}/h)`
-                          : 'Lương tháng'}
+                          ? `Lương giờ (${formatMoney(effectiveRate)}/h)`
+                          : `Lương tháng (${formatMoney(effectiveRate)})`}
                       </span>
+                      {line?.is_locked && (
+                        <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[10px] font-bold text-slate-700">
+                          Đã khóa snapshot
+                        </span>
+                      )}
                     </div>
-                    <p className="mt-0.5 text-xs text-muted-foreground">
-                      {`Payable thực tế: ${payableHours}h`}
-                      {p.allowance
-                        ? ` · Phụ cấp ${formatMoney(p.allowance)}`
-                        : ''}
-                    </p>
+                    <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px]">
+                      <span className="rounded-md bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-800">
+                        Giờ thường: {formatHours(regularMinutes)} ({formatMoney(regularAmount)})
+                      </span>
+                      <span className="rounded-md bg-blue-50 px-2 py-0.5 font-semibold text-blue-800">
+                        OT đã duyệt: {formatHours(overtimeMinutes)} ({formatMoney(overtimeAmount)})
+                      </span>
+                      <span
+                        className={`rounded-md px-2 py-0.5 font-semibold ${
+                          pendingMinutes > 0 || pendingAmountLine > 0
+                            ? 'bg-amber-50 text-amber-800'
+                            : 'bg-muted/70 text-muted-foreground'
+                        }`}
+                      >
+                        Chờ duyệt: {formatHours(pendingMinutes)} ({formatMoney(pendingAmountLine)})
+                      </span>
+                      {adjustmentAmount !== 0 && (
+                        <span className="rounded-md bg-muted px-2 py-0.5 font-semibold text-foreground">
+                          Điều chỉnh: {formatMoney(adjustmentAmount)}
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </div>
 
@@ -1915,7 +2057,7 @@ function PayrollTab({
               ? 'Bảng lương kỳ này đã được khóa và lưu Snapshot'
               : hasPending
                 ? 'Cần duyệt hết các mục Pending trước khi khóa lương'
-                : 'Khóa & Chốt bảng lương tháng hiện tại'}
+                : 'Khóa & Chốt bảng lương kỳ hiện tại'}
           </button>
         </div>
       )}
@@ -1927,10 +2069,19 @@ function CheckinTab({
   activeUser,
   shopSettings,
   onPunchRecorded,
+  onExceptionSubmitted,
 }: {
   activeUser: UserProfile;
-  shopSettings: { lat: number; lng: number; radius: number; storeName: string; requireGeofence?: boolean };
-  onPunchRecorded: (ev: 'check_in' | 'check_out') => void;
+  shopSettings: {
+    lat: number;
+    lng: number;
+    radius: number;
+    maxGpsAccuracy?: number;
+    storeName: string;
+    requireGeofence?: boolean;
+  };
+  onPunchRecorded: (ev: 'check_in' | 'check_out') => void | Promise<void>;
+  onExceptionSubmitted?: () => void | Promise<void>;
 }) {
   const [locating, setLocating] = useState(false);
   const [userCoords, setUserCoords] = useState<{
@@ -1943,82 +2094,149 @@ function CheckinTab({
   const [checkedIn, setCheckedIn] = useState(false);
   const [checkInTime, setCheckInTime] = useState<string | null>(null);
   const [currentShift, setCurrentShift] = useState<Awaited<ReturnType<typeof fetchAttendanceShift>>>(null);
+  const [myExceptions, setMyExceptions] = useState<EmployeeExceptionItem[]>([]);
+  const [explainingId, setExplainingId] = useState<string | null>(null);
+  const [explanationMsg, setExplanationMsg] = useState('');
+  const [submittingExpl, setSubmittingExpl] = useState(false);
 
-  const shopLocation = { lat: shopSettings.lat, lng: shopSettings.lng };
+  const shopLocation = useMemo(
+    () => ({ lat: shopSettings.lat, lng: shopSettings.lng }),
+    [shopSettings.lat, shopSettings.lng],
+  );
+  const maxAccuracy = shopSettings.maxGpsAccuracy ?? 150;
+  const activeUserId = activeUser.id;
 
-  useEffect(() => {
-    if (!activeUser?.id) return;
-    void (async () => {
-      try {
-        const events = await fetchTodayAttendance(activeUser.id);
-        if (events && events.length > 0) {
-          const latest = events[0];
-          if (latest.event === 'check_in') {
-            setCheckedIn(true);
-            const t = new Date(latest.occurred_at).toLocaleTimeString('vi-VN', {
+  const refreshShiftState = async (employeeId: string) => {
+    try {
+      const shift = await fetchAttendanceShift(employeeId);
+      setCurrentShift(shift);
+      if (shift) {
+        const events = await fetchAttendanceForShift(shift.id);
+        const checkInEvt = events.find((e) => e.event === 'check_in');
+        const checkOutEvt = events.find((e) => e.event === 'check_out');
+        const latest = events[events.length - 1];
+        if (checkInEvt && !checkOutEvt) {
+          setCheckedIn(true);
+          setCheckInTime(
+            new Date(checkInEvt.occurred_at).toLocaleTimeString('vi-VN', {
               hour: '2-digit',
               minute: '2-digit',
-            });
-            setCheckInTime(t);
+            }),
+          );
+        } else {
+          setCheckedIn(false);
+          setCheckInTime(null);
+        }
+        if (latest?.latitude != null && latest?.longitude != null) {
+          setUserCoords({
+            lat: latest.latitude,
+            lng: latest.longitude,
+            accuracy: Math.round(latest.accuracy_meters || 0),
+          });
+        }
+        if (typeof latest?.distance_meters === 'number') {
+          setDistanceToShop(Math.round(latest.distance_meters));
+        }
+      } else {
+        setCheckedIn(false);
+        setCheckInTime(null);
+      }
+
+      const excs = await fetchMyExceptions(employeeId);
+      setMyExceptions(excs);
+    } catch (err) {
+      console.warn('Failed to load shift state:', err);
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const shift = await fetchAttendanceShift(activeUserId);
+        if (!active) return;
+        setCurrentShift(shift);
+        if (shift) {
+          const events = await fetchAttendanceForShift(shift.id);
+          if (!active) return;
+          const checkInEvt = events.find((e) => e.event === 'check_in');
+          const checkOutEvt = events.find((e) => e.event === 'check_out');
+          const latest = events[events.length - 1];
+          if (checkInEvt && !checkOutEvt) {
+            setCheckedIn(true);
+            setCheckInTime(
+              new Date(checkInEvt.occurred_at).toLocaleTimeString('vi-VN', {
+                hour: '2-digit',
+                minute: '2-digit',
+              }),
+            );
           } else {
             setCheckedIn(false);
+            setCheckInTime(null);
           }
-          if (latest.latitude && latest.longitude) {
+          if (latest?.latitude != null && latest?.longitude != null) {
             setUserCoords({
               lat: latest.latitude,
               lng: latest.longitude,
               accuracy: Math.round(latest.accuracy_meters || 0),
             });
           }
-          if (typeof latest.distance_meters === 'number') {
+          if (typeof latest?.distance_meters === 'number') {
             setDistanceToShop(Math.round(latest.distance_meters));
           }
+        } else {
+          setCheckedIn(false);
+          setCheckInTime(null);
         }
+
+        const excs = await fetchMyExceptions(activeUserId);
+        if (!active) return;
+        setMyExceptions(excs);
       } catch (err) {
-        console.warn('Failed to load today punches:', err);
+        console.warn('Failed to load shift state:', err);
       }
     })();
-  }, [activeUser?.id]);
-
-  useEffect(() => {
-    if (!activeUser?.id) return;
-    void fetchAttendanceShift(activeUser.id)
-      .then(setCurrentShift)
-      .catch(() => setCurrentShift(null));
-  }, [activeUser?.id]);
+    return () => {
+      active = false;
+    };
+  }, [activeUserId]);
 
   const handleFetchGpsAndPunch = (eventType: 'check_in' | 'check_out') => {
     setLocating(true);
+    setGpsError(null);
 
     if (!navigator.geolocation) {
       setLocating(false);
       setGpsError('Thiết bị/trình duyệt không hỗ trợ định vị GPS. Không thể chấm công.');
       return;
     }
-    setGpsError(null);
 
     if (!currentShift) {
       setLocating(false);
-      setGpsError('Hôm nay bạn chưa có ca làm việc được xếp. Vui lòng liên hệ quản lý.');
+      setGpsError('Hiện chưa có ca làm việc hợp lệ được xếp. Vui lòng liên hệ quản lý.');
       return;
     }
 
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
+        let measuredDist: number | null = null;
+        let measuredAcc: number | null = null;
         try {
           const lat = pos.coords.latitude;
           const lng = pos.coords.longitude;
           const acc = Math.round(pos.coords.accuracy);
+          measuredAcc = acc;
           setUserCoords({ lat, lng, accuracy: acc });
 
           const dist = Math.round(distanceMeters(shopLocation, { lat, lng }));
+          measuredDist = dist;
           setDistanceToShop(dist);
 
-          if (acc > 150) {
-            throw new Error('GPS_ACCURACY_TOO_LOW');
+          if (acc > maxAccuracy) {
+            throw new Error(`GPS_ACCURACY_TOO_LOW:${acc}`);
           }
           if (shopSettings.requireGeofence !== false && dist > shopSettings.radius) {
-            throw new Error('OUTSIDE_GEOFENCE');
+            throw new Error(`OUTSIDE_GEOFENCE:${dist}`);
           }
 
           const saved = await recordAttendance({
@@ -2044,13 +2262,26 @@ function CheckinTab({
             setCurrentShift({ ...currentShift, status: 'completed' });
           }
           setGpsError(null);
-          onPunchRecorded(eventType);
+          await onPunchRecorded(eventType);
+          await refreshShiftState(activeUserId);
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
-          if (msg.includes('OUTSIDE_GEOFENCE')) {
-            setGpsError('Bạn đang ở ngoài phạm vi chấm công của shop.');
+          if (msg.includes('NETWORK_ERROR')) {
+            setGpsError(
+              'Mất kết nối mạng — lượt chấm CHƯA được máy chủ xác nhận. Khi có mạng lại, bấm thử lại (hệ thống tự chống trùng lượt).',
+            );
+          } else if (msg.includes('OUTSIDE_GEOFENCE')) {
+            setGpsError(
+              `Bạn đang ở ngoài phạm vi shop (${measuredDist ?? '?'}m / cho phép ${shopSettings.radius}m).`,
+            );
           } else if (msg.includes('GPS_ACCURACY_TOO_LOW')) {
-            setGpsError('GPS chưa đủ chính xác. Hãy đứng yên vài giây, bật vị trí chính xác và thử lại.');
+            setGpsError(
+              `Độ chính xác GPS chưa đạt (±${measuredAcc ?? '?'}m > ${maxAccuracy}m). Hãy đứng yên vài giây, bật Vị trí chính xác và thử lại.`,
+            );
+          } else if (msg.includes('PAYROLL_PERIOD_LOCKED')) {
+            setGpsError('Kỳ lương chứa ca này đã khóa, không thể ghi nhận thêm lượt chấm.');
+          } else if (msg.includes('SHIFT_OUTSIDE_ALLOWED_WINDOW')) {
+            setGpsError('Ngoài khung giờ cho phép chấm công của ca (trước 2h đến sau ca 6h).');
           } else if (msg.includes('NO_SCHEDULED_SHIFT') || msg.includes('SHIFT_NOT_FOUND')) {
             setGpsError('Không tìm thấy ca làm việc hợp lệ để chấm công.');
           } else if (msg.includes('ALREADY_CHECKED_IN')) {
@@ -2060,35 +2291,62 @@ function CheckinTab({
           } else if (msg.includes('SHIFT_ALREADY_COMPLETED') || msg.includes('ALREADY_CHECKED_OUT')) {
             setGpsError('Ca này đã được check-out và hoàn tất.');
           } else {
-            setGpsError('Chấm công chưa được ghi nhận. Vui lòng thử lại hoặc báo quản lý.');
+            setGpsError('Chấm công chưa được máy chủ xác nhận. Vui lòng thử lại hoặc báo quản lý.');
           }
         } finally {
           setLocating(false);
         }
       },
-      () => {
+      (geoErr) => {
         setLocating(false);
-        setGpsError('Không lấy được vị trí. Hãy bật GPS và cấp quyền vị trí cho trình duyệt rồi thử lại.');
+        if (geoErr?.code === 1) {
+          setGpsError('Trình duyệt chưa được cấp quyền Vị trí (GPS). Hãy bật quyền vị trí trong Cài đặt Safari/iPhone.');
+        } else if (geoErr?.code === 3) {
+          setGpsError('Hết thời gian chờ lấy GPS. Hãy ra gần cửa hoặc bật Vị trí chính xác rồi thử lại.');
+        } else {
+          setGpsError('Không lấy được vị trí GPS hiện tại. Hãy kiểm tra GPS và thử lại.');
+        }
       },
       { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 },
     );
   };
 
+  const handleSendExplanation = async (exc: EmployeeExceptionItem) => {
+    if (!explanationMsg.trim() || !activeUser.organizationId) return;
+    setSubmittingExpl(true);
+    try {
+      await submitExplanation({
+        organizationId: activeUser.organizationId,
+        exceptionId: exc.id,
+        employeeId: activeUser.id,
+        message: explanationMsg.trim(),
+      });
+      setExplainingId(null);
+      setExplanationMsg('');
+      await refreshShiftState(activeUserId);
+      if (onExceptionSubmitted) await onExceptionSubmitted();
+    } catch (err) {
+      setGpsError(err instanceof Error ? err.message : 'Không gửi được giải trình');
+    } finally {
+      setSubmittingExpl(false);
+    }
+  };
+
   const isInside =
     distanceToShop !== null ? distanceToShop <= shopSettings.radius : true;
   const currentShiftLabel = currentShift
-    ? `${new Date(currentShift.starts_at).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })} — ${new Date(currentShift.ends_at).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}`
+    ? formatShiftRange(currentShift.starts_at, currentShift.ends_at)
     : 'Chưa có ca hôm nay';
-  const shiftCompleted = currentShift?.status === 'completed';
+  const shiftCompleted = currentShift?.status === 'completed' || currentShift?.status === 'approved';
 
   return (
-    <div className="mx-auto max-w-md">
+    <div className="mx-auto max-w-md space-y-5">
       <section className="rounded-[32px] border bg-card p-6 text-center shadow-md">
         <div className="mx-auto grid size-16 place-items-center rounded-3xl bg-secondary text-primary shadow-xs">
           <LocateFixed className="size-8" />
         </div>
 
-        <p className="mt-5 eyebrow">Ca làm việc hôm nay</p>
+        <p className="mt-5 eyebrow">Ca làm việc hiện tại</p>
         <h2 className="mt-1 text-3xl font-bold tracking-tight">
           {currentShiftLabel}
         </h2>
@@ -2135,10 +2393,10 @@ function CheckinTab({
             <div className="rounded-2xl bg-emerald-50 border border-emerald-200 p-4 text-emerald-800">
               <CheckCircle2 className="mx-auto size-6 text-emerald-600" />
               <p className="mt-2 font-bold text-sm">
-                Đã Check-in thành công lúc {checkInTime}
+                Đã Check-in (máy chủ xác nhận lúc {checkInTime})
               </p>
               <p className="mt-1 text-xs text-emerald-700">
-                Đang tích lũy giờ công Payable · Vui lòng check-out khi tan ca
+                Giờ chấm gốc được giữ nguyên · Vui lòng check-out khi tan ca
               </p>
             </div>
 
@@ -2148,7 +2406,7 @@ function CheckinTab({
               disabled={locating || !currentShift || shiftCompleted}
               className="w-full rounded-2xl border border-rose-200 bg-rose-50 px-5 py-4 text-sm font-bold text-rose-700 hover:bg-rose-100 transition disabled:opacity-50"
             >
-              {locating ? 'Đang xác nhận tọa độ...' : 'Check-out kết thúc ca'}
+              {locating ? 'Đang gửi lên máy chủ...' : 'Check-out kết thúc ca'}
             </button>
           </div>
         ) : (
@@ -2159,9 +2417,9 @@ function CheckinTab({
             className="w-full rounded-2xl bg-primary px-5 py-5 text-base font-bold text-primary-foreground shadow-lg shadow-emerald-950/15 hover:opacity-95 transition disabled:opacity-60"
           >
             {shiftCompleted
-              ? 'Ca hôm nay đã hoàn tất'
+              ? 'Ca hiện tại đã hoàn tất'
               : locating
-                ? 'Đang xác minh vị trí GPS...'
+                ? 'Đang xác minh GPS & chờ máy chủ...'
                 : currentShift
                   ? 'Bấm Check-in bằng GPS'
                   : 'Chưa có ca để check-in'}
@@ -2170,9 +2428,95 @@ function CheckinTab({
 
         <p className="mt-5 flex items-center justify-center gap-1.5 text-[11px] text-muted-foreground">
           <ShieldCheck className="size-3.5 text-emerald-600" />
-          Tọa độ được xác thực tự động và bảo mật bằng Idempotency Key
+          Chỉ báo thành công khi máy chủ xác nhận · Idempotency Key chống trùng
         </p>
       </section>
+
+      {myExceptions.length > 0 && (
+        <section className="rounded-[28px] border bg-card p-5 shadow-xs">
+          <p className="eyebrow">Ngoại lệ & Giải trình của tôi</p>
+          <h3 className="mt-1 text-base font-bold">
+            Cần giải trình để tính công ({myExceptions.length})
+          </h3>
+          <div className="mt-3 space-y-3">
+            {myExceptions.map((exc) => (
+              <div key={exc.id} className="rounded-2xl border bg-muted/30 p-3.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-foreground">
+                    {exc.kind === 'missing_check_out'
+                      ? 'Quên Check-out'
+                      : exc.kind === 'missing_check_in'
+                        ? 'Quên Check-in'
+                        : exc.kind === 'late'
+                          ? 'Đi trễ'
+                          : exc.kind === 'early_leave'
+                            ? 'Về sớm'
+                            : exc.kind}
+                  </span>
+                  <span className="rounded-md bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-800">
+                    {exc.explanationStatus === 'submitted' ? 'Đã gửi giải trình' : 'Chờ giải trình'}
+                  </span>
+                </div>
+                {exc.shiftStartsAt && exc.shiftEndsAt && (
+                  <p className="mt-1 text-muted-foreground">
+                    Ca: {new Date(exc.shiftStartsAt).toLocaleDateString('vi-VN')} ·{' '}
+                    {formatShiftRange(exc.shiftStartsAt, exc.shiftEndsAt)}
+                  </p>
+                )}
+                {exc.explanationMessage && (
+                  <p className="mt-1.5 text-foreground">
+                    Nội dung đã gửi: <span className="italic">{exc.explanationMessage}</span>
+                  </p>
+                )}
+                {exc.explanationStatus !== 'submitted' && (
+                  explainingId === exc.id ? (
+                    <div className="mt-2.5 space-y-2">
+                      <textarea
+                        rows={2}
+                        value={explanationMsg}
+                        onChange={(e) => setExplanationMsg(e.target.value)}
+                        placeholder="Nhập lý do (vd: Tối qua đóng tiệm vội nên quên bấm check-out lúc 12:00)"
+                        className="w-full rounded-xl border bg-background p-2.5 text-xs outline-none focus:ring-2 focus:ring-primary/25"
+                      />
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleSendExplanation(exc)}
+                          disabled={submittingExpl || !explanationMsg.trim()}
+                          className="flex-1 rounded-xl bg-primary px-3 py-2 text-xs font-bold text-primary-foreground disabled:opacity-50"
+                        >
+                          {submittingExpl ? 'Đang gửi...' : 'Gửi giải trình'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setExplainingId(null);
+                            setExplanationMsg('');
+                          }}
+                          className="rounded-xl border bg-background px-3 py-2 text-xs font-bold"
+                        >
+                          Hủy
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExplainingId(exc.id);
+                        setExplanationMsg('');
+                      }}
+                      className="mt-2 rounded-xl border bg-background px-3 py-1.5 text-xs font-bold text-primary hover:bg-muted"
+                    >
+                      Viết giải trình
+                    </button>
+                  )
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
     </div>
   );
 }

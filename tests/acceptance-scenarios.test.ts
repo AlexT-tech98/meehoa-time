@@ -1,0 +1,720 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  fetchAttendanceForShift,
+  fetchAttendanceShift,
+  fetchMyExceptions,
+  fetchPayrollLines,
+  fetchPendingApprovals,
+  fetchShiftsForRange,
+  fetchStaffProfiles,
+  lockPayroll,
+  recordAttendance,
+  refreshPayrollPeriod,
+  registerMockAdapter,
+  reviewApproval,
+  saveWeeklyShifts,
+  signIn,
+  signOut,
+  submitExplanation,
+  updateStaffProfile,
+} from '../lib/data-service';
+import {
+  createMockAdapter,
+  getMockState,
+  MOCK_EMP1_ID,
+  MOCK_EMP2_ID,
+  MOCK_OWNER_ID,
+  resetMockState,
+  setMockNetworkDropNext,
+  setMockNow,
+} from '../lib/mock-acceptance-store';
+
+const SHOP_LAT = 10.7932193;
+const SHOP_LNG = 106.7037517;
+
+describe('MEEHOA TIME Recovery - Mock Acceptance Suite (TC01-TC08)', () => {
+  beforeEach(() => {
+    registerMockAdapter(createMockAdapter());
+    resetMockState({
+      emptyOperational: true,
+      nowMs: new Date('2026-12-07T08:00:00+07:00').getTime(),
+    });
+  });
+
+  afterEach(async () => {
+    await signOut();
+    setMockNetworkDropNext(null);
+    setMockNow(null);
+    registerMockAdapter(null);
+  });
+
+  it('TC01: Overnight shift (22:00 -> 02:00) restores across midnight on reload and calculates 4h regular', async () => {
+    await signIn('QL01', '123456');
+    await saveWeeklyShifts(
+      getMockState().organizationId,
+      MOCK_OWNER_ID,
+      [
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-07T22:00:00+07:00',
+          ends_at: '2026-12-08T02:00:00+07:00',
+          note: 'Ca đêm sự kiện',
+        },
+      ],
+      '2026-12-07T00:00:00+07:00',
+      '2026-12-13T23:59:59+07:00',
+      [MOCK_EMP1_ID],
+    );
+    await signOut();
+
+    await signIn('NV01', '123456');
+    setMockNow('2026-12-07T22:00:00+07:00');
+    const shiftAtStart = await fetchAttendanceShift(MOCK_EMP1_ID);
+    expect(shiftAtStart).not.toBeNull();
+    expect(shiftAtStart!.starts_at).toBe('2026-12-07T22:00:00+07:00');
+    expect(shiftAtStart!.ends_at).toBe('2026-12-08T02:00:00+07:00');
+
+    const checkInEvt = await recordAttendance({
+      organizationId: getMockState().organizationId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: shiftAtStart!.id,
+      event: 'check_in',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 15,
+    });
+    expect(checkInEvt.event).toBe('check_in');
+
+    // Simulate closing and reopening iPhone Safari after midnight at 01:30 on 2026-12-08
+    setMockNow('2026-12-08T01:30:00+07:00');
+    const shiftAfterMidnight = await fetchAttendanceShift(MOCK_EMP1_ID);
+    expect(shiftAfterMidnight?.id).toBe(shiftAtStart!.id);
+    expect(shiftAfterMidnight?.status).toBe('in_progress');
+
+    const eventsBeforeOut = await fetchAttendanceForShift(shiftAfterMidnight!.id);
+    expect(eventsBeforeOut).toHaveLength(1);
+    expect(eventsBeforeOut[0].event).toBe('check_in');
+
+    setMockNow('2026-12-08T02:00:00+07:00');
+    const checkOutEvt = await recordAttendance({
+      organizationId: getMockState().organizationId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: shiftAfterMidnight!.id,
+      event: 'check_out',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 15,
+    });
+    expect(checkOutEvt.event).toBe('check_out');
+
+    const finalShift = getMockState().shifts.find((s) => s.id === shiftAtStart!.id)!;
+    expect(finalShift.regular_minutes).toBe(240);
+    expect(finalShift.overtime_minutes).toBe(0);
+    expect(finalShift.pending_minutes).toBe(0);
+    expect(getMockState().attendanceExceptions).toHaveLength(0);
+  });
+
+  it('TC02: Missed punch holds pay, allows employee explanation without altering raw punch, and restores payable on approval', async () => {
+    await signIn('QL01', '123456');
+    await saveWeeklyShifts(
+      getMockState().organizationId,
+      MOCK_OWNER_ID,
+      [
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-05T08:00:00+07:00',
+          ends_at: '2026-12-05T12:00:00+07:00',
+        },
+      ],
+      '2026-12-01T00:00:00+07:00',
+      '2026-12-07T23:59:59+07:00',
+      [MOCK_EMP1_ID],
+    );
+    await signOut();
+
+    // NV01 checks in at 08:00 and forgets check-out
+    await signIn('NV01', '123456');
+    setMockNow('2026-12-05T08:00:00+07:00');
+    const shift = await fetchAttendanceShift(MOCK_EMP1_ID);
+    await recordAttendance({
+      organizationId: getMockState().organizationId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: shift!.id,
+      event: 'check_in',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    await signOut();
+
+    // Manager refreshes payroll at 20:00 -> missing_check_out held
+    await signIn('QL01', '123456');
+    setMockNow('2026-12-05T20:00:00+07:00');
+    const period = await refreshPayrollPeriod();
+    let lines = await fetchPayrollLines(period!.id);
+    const nv1Held = lines.find((l) => l.employee_id === MOCK_EMP1_ID)!;
+    expect(nv1Held.regular_minutes).toBe(0);
+    expect(nv1Held.pending_minutes).toBe(240);
+    expect(nv1Held.confidence).toBe('pending');
+    await expect(lockPayroll(period!.id)).rejects.toThrow('PAYROLL_HAS_PENDING_ITEMS');
+    await signOut();
+
+    // Employee submits explanation
+    await signIn('NV01', '123456');
+    const myExcs = await fetchMyExceptions(MOCK_EMP1_ID);
+    expect(myExcs).toHaveLength(1);
+    expect(myExcs[0].kind).toBe('missing_check_out');
+
+    await submitExplanation({
+      organizationId: getMockState().organizationId,
+      exceptionId: myExcs[0].id,
+      employeeId: MOCK_EMP1_ID,
+      message: 'Đóng tiệm vội nên quên bấm check-out lúc 12:00',
+    });
+
+    // Original raw check-in punch remains untouched
+    const rawEvents = await fetchAttendanceForShift(shift!.id);
+    expect(rawEvents).toHaveLength(1);
+    expect(rawEvents[0].occurred_at).toBe('2026-12-05T01:00:00.000Z');
+    await signOut();
+
+    // Manager approves explanation -> regular restored, pending cleared, raw punch still untouched
+    await signIn('QL01', '123456');
+    const approvals = await fetchPendingApprovals(getMockState().organizationId);
+    const explApproval = approvals.find((a) => a.shiftId === shift!.id)!;
+    expect(explApproval.reason).toContain('Đóng tiệm vội');
+    await reviewApproval(explApproval, true, MOCK_OWNER_ID, getMockState().organizationId);
+
+    const refreshed = await refreshPayrollPeriod(period!.id);
+    lines = await fetchPayrollLines(refreshed!.id);
+    const nv1After = lines.find((l) => l.employee_id === MOCK_EMP1_ID)!;
+    expect(nv1After.regular_minutes).toBe(240);
+    expect(nv1After.pending_minutes).toBe(0);
+    expect(nv1After.confidence).toBe('ready');
+    expect(nv1After.gross_amount).toBe(100000);
+
+    const rawEventsAfter = await fetchAttendanceForShift(shift!.id);
+    expect(rawEventsAfter).toHaveLength(1);
+    expect(rawEventsAfter[0].occurred_at).toBe('2026-12-05T01:00:00.000Z');
+  });
+
+  it('TC03: Overtime stays pending until manager approves, and rejected OT adds 0đ', async () => {
+    await signIn('QL01', '123456');
+    await saveWeeklyShifts(
+      getMockState().organizationId,
+      MOCK_OWNER_ID,
+      [
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-06T08:00:00+07:00',
+          ends_at: '2026-12-06T12:00:00+07:00',
+        },
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-07T08:00:00+07:00',
+          ends_at: '2026-12-07T12:00:00+07:00',
+        },
+      ],
+      '2026-12-01T00:00:00+07:00',
+      '2026-12-10T23:59:59+07:00',
+      [MOCK_EMP1_ID],
+    );
+    await signOut();
+
+    // Day 1: 2h OT (+120m)
+    await signIn('NV01', '123456');
+    setMockNow('2026-12-06T08:00:00+07:00');
+    const shift1 = await fetchAttendanceShift(MOCK_EMP1_ID);
+    await recordAttendance({
+      organizationId: getMockState().organizationId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: shift1!.id,
+      event: 'check_in',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    setMockNow('2026-12-06T14:00:00+07:00');
+    await recordAttendance({
+      organizationId: getMockState().organizationId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: shift1!.id,
+      event: 'check_out',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+
+    // Day 2: 1h OT (+60m)
+    setMockNow('2026-12-07T08:00:00+07:00');
+    const shift2 = await fetchAttendanceShift(MOCK_EMP1_ID);
+    await recordAttendance({
+      organizationId: getMockState().organizationId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: shift2!.id,
+      event: 'check_in',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    setMockNow('2026-12-07T13:00:00+07:00');
+    await recordAttendance({
+      organizationId: getMockState().organizationId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: shift2!.id,
+      event: 'check_out',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    await signOut();
+
+    await signIn('QL01', '123456');
+    const period = await refreshPayrollPeriod();
+    let lines = await fetchPayrollLines(period!.id);
+    let nv1 = lines.find((l) => l.employee_id === MOCK_EMP1_ID)!;
+    // Before approval: 8h regular = 200,000đ, 0h OT approved, 3h pending = 75,000đ
+    expect(nv1.regular_minutes).toBe(480);
+    expect(nv1.overtime_minutes).toBe(0);
+    expect(nv1.pending_minutes).toBe(180);
+    expect(nv1.gross_amount).toBe(200000);
+
+    const approvals = await fetchPendingApprovals(getMockState().organizationId);
+    const ot1 = approvals.find((a) => a.shiftId === shift1!.id && a.kind === 'overtime')!;
+    const ot2 = approvals.find((a) => a.shiftId === shift2!.id && a.kind === 'overtime')!;
+
+    // Approve 90m on shift 1, reject shift 2
+    await reviewApproval(
+      { ...ot1, proposedMinutes: 90 },
+      true,
+      MOCK_OWNER_ID,
+      getMockState().organizationId,
+    );
+    await reviewApproval(ot2, false, MOCK_OWNER_ID, getMockState().organizationId);
+
+    await refreshPayrollPeriod(period!.id);
+    lines = await fetchPayrollLines(period!.id);
+    nv1 = lines.find((l) => l.employee_id === MOCK_EMP1_ID)!;
+    // 8h * 25,000 = 200,000đ + 1.5h * 25,000 * 1.5 = 56,250đ => 256,250đ
+    expect(nv1.overtime_minutes).toBe(90);
+    expect(nv1.pending_minutes).toBe(0);
+    expect(nv1.overtime_amount).toBe(56250);
+    expect(nv1.gross_amount).toBe(256250);
+    expect(nv1.confidence).toBe('ready');
+  });
+
+  it('TC04: Rejects GPS outside geofence (>120m) and low GPS accuracy (>150m) with zero punches saved', async () => {
+    await signIn('QL01', '123456');
+    await saveWeeklyShifts(
+      getMockState().organizationId,
+      MOCK_OWNER_ID,
+      [
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-07T08:00:00+07:00',
+          ends_at: '2026-12-07T12:00:00+07:00',
+        },
+      ],
+      '2026-12-07T00:00:00+07:00',
+      '2026-12-07T23:59:59+07:00',
+      [MOCK_EMP1_ID],
+    );
+    await signOut();
+
+    await signIn('NV01', '123456');
+    setMockNow('2026-12-07T08:00:00+07:00');
+    const shift = await fetchAttendanceShift(MOCK_EMP1_ID);
+
+    // ~450m away
+    await expect(
+      recordAttendance({
+        organizationId: getMockState().organizationId,
+        employeeId: MOCK_EMP1_ID,
+        shiftId: shift!.id,
+        event: 'check_in',
+        lat: 10.7973,
+        lng: SHOP_LNG,
+        accuracy: 20,
+      }),
+    ).rejects.toThrow('OUTSIDE_GEOFENCE');
+
+    // Low accuracy (200m > 150m)
+    await expect(
+      recordAttendance({
+        organizationId: getMockState().organizationId,
+        employeeId: MOCK_EMP1_ID,
+        shiftId: shift!.id,
+        event: 'check_in',
+        lat: SHOP_LAT,
+        lng: SHOP_LNG,
+        accuracy: 200,
+      }),
+    ).rejects.toThrow('GPS_ACCURACY_TOO_LOW');
+
+    expect(await fetchAttendanceForShift(shift!.id)).toHaveLength(0);
+    expect(getMockState().shifts.find((s) => s.id === shift!.id)!.status).toBe('scheduled');
+  });
+
+  it('TC05: Network drop before/after server commit does not report false success and retry creates zero duplicates', async () => {
+    await signIn('QL01', '123456');
+    await saveWeeklyShifts(
+      getMockState().organizationId,
+      MOCK_OWNER_ID,
+      [
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-07T08:00:00+07:00',
+          ends_at: '2026-12-07T12:00:00+07:00',
+        },
+      ],
+      '2026-12-07T00:00:00+07:00',
+      '2026-12-07T23:59:59+07:00',
+      [MOCK_EMP1_ID],
+    );
+    await signOut();
+
+    await signIn('NV01', '123456');
+    setMockNow('2026-12-07T08:00:00+07:00');
+    const shift = await fetchAttendanceShift(MOCK_EMP1_ID);
+
+    // 5A: Drop before reaching server -> throws NETWORK_ERROR, 0 events saved, retry succeeds
+    setMockNetworkDropNext('before_commit');
+    await expect(
+      recordAttendance({
+        organizationId: getMockState().organizationId,
+        employeeId: MOCK_EMP1_ID,
+        shiftId: shift!.id,
+        event: 'check_in',
+        lat: SHOP_LAT,
+        lng: SHOP_LNG,
+        accuracy: 10,
+      }),
+    ).rejects.toThrow('NETWORK_ERROR');
+    expect(await fetchAttendanceForShift(shift!.id)).toHaveLength(0);
+
+    const firstEvt = await recordAttendance({
+      organizationId: getMockState().organizationId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: shift!.id,
+      event: 'check_in',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    expect(await fetchAttendanceForShift(shift!.id)).toHaveLength(1);
+
+    // 5B: Check-out commits on server, response drops on network -> retry 40s later reuses idempotency key and returns same event
+    setMockNow('2026-12-07T12:00:00+07:00');
+    setMockNetworkDropNext('after_commit');
+    await expect(
+      recordAttendance({
+        organizationId: getMockState().organizationId,
+        employeeId: MOCK_EMP1_ID,
+        shiftId: shift!.id,
+        event: 'check_out',
+        lat: SHOP_LAT,
+        lng: SHOP_LNG,
+        accuracy: 10,
+      }),
+    ).rejects.toThrow('NETWORK_ERROR');
+
+    setMockNow('2026-12-07T12:00:45+07:00');
+    const retriedOut = await recordAttendance({
+      organizationId: getMockState().organizationId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: shift!.id,
+      event: 'check_out',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    const events = await fetchAttendanceForShift(shift!.id);
+    expect(events).toHaveLength(2);
+    expect(events[0].id).toBe(firstEvt.id);
+    expect(events[1].id).toBe(retriedOut.id);
+  });
+
+  it('TC06: Hourly and monthly payroll reconcile exactly with manual spreadsheet formulas', async () => {
+    const state = getMockState();
+    // NV01 hourly (25,000đ/h): 16h regular (two 8h shifts) + 2h approved OT + 1h pending OT
+    // Hand calc: 16 * 25,000 + 2 * 25,000 * 1.5 = 400,000 + 75,000 = 475,000đ; pending = 25,000đ
+    for (const dayIso of ['2026-12-03', '2026-12-04']) {
+      const shId = `s-nv1-${dayIso}`;
+      state.shifts.push({
+        id: shId,
+        organization_id: state.organizationId,
+        employee_id: MOCK_EMP1_ID,
+        location_id: state.location.id,
+        starts_at: `${dayIso}T08:00:00+07:00`,
+        ends_at: `${dayIso}T16:00:00+07:00`,
+        break_minutes: 0,
+        note: 'Ca 8h',
+        status: 'completed',
+        regular_minutes: 480,
+        overtime_minutes: dayIso === '2026-12-03' ? 120 : 0,
+        pending_minutes: dayIso === '2026-12-04' ? 60 : 0,
+        source: 'manual',
+      });
+      state.attendanceEvents.push(
+        {
+          id: `e-in-${shId}`,
+          organization_id: state.organizationId,
+          employee_id: MOCK_EMP1_ID,
+          shift_id: shId,
+          event: 'check_in',
+          occurred_at: `${dayIso}T08:00:00+07:00`,
+          client_occurred_at: `${dayIso}T08:00:00+07:00`,
+          latitude: SHOP_LAT,
+          longitude: SHOP_LNG,
+          accuracy_meters: 10,
+          distance_meters: 0,
+          within_geofence: true,
+          device_id: null,
+          idempotency_key: `k-in-${shId}`,
+          user_agent: 'vitest',
+          exception_note: null,
+        },
+        {
+          id: `e-out-${shId}`,
+          organization_id: state.organizationId,
+          employee_id: MOCK_EMP1_ID,
+          shift_id: shId,
+          event: 'check_out',
+          occurred_at: dayIso === '2026-12-03' ? `${dayIso}T18:00:00+07:00` : `${dayIso}T17:00:00+07:00`,
+          client_occurred_at: dayIso === '2026-12-03' ? `${dayIso}T18:00:00+07:00` : `${dayIso}T17:00:00+07:00`,
+          latitude: SHOP_LAT,
+          longitude: SHOP_LNG,
+          accuracy_meters: 10,
+          distance_meters: 0,
+          within_geofence: true,
+          device_id: null,
+          idempotency_key: `k-out-${shId}`,
+          user_agent: 'vitest',
+          exception_note: null,
+        },
+      );
+    }
+
+    // NV02 monthly (7,800,000đ / 208h = 37,500đ/h): 13 days * 8h = 104h regular (6,240m = 50%) + 2h approved OT (120m)
+    // Hand calc: 3,900,000 + (2 * 37,500 * 1.5 = 112,500) = 4,012,500đ
+    state.shifts.push({
+      id: 's-nv2-reconcile',
+      organization_id: state.organizationId,
+      employee_id: MOCK_EMP2_ID,
+      location_id: state.location.id,
+      starts_at: '2026-12-04T08:00:00+07:00',
+      ends_at: '2026-12-04T16:00:00+07:00',
+      break_minutes: 0,
+      note: 'Tổng công 104h + 2h OT',
+      status: 'completed',
+      regular_minutes: 6240,
+      overtime_minutes: 120,
+      pending_minutes: 0,
+      source: 'manual',
+    });
+    state.attendanceEvents.push(
+      {
+        id: 'e-in-nv2',
+        organization_id: state.organizationId,
+        employee_id: MOCK_EMP2_ID,
+        shift_id: 's-nv2-reconcile',
+        event: 'check_in',
+        occurred_at: '2026-12-04T08:00:00+07:00',
+        client_occurred_at: '2026-12-04T08:00:00+07:00',
+        latitude: SHOP_LAT,
+        longitude: SHOP_LNG,
+        accuracy_meters: 10,
+        distance_meters: 0,
+        within_geofence: true,
+        device_id: null,
+        idempotency_key: 'k-in-nv2',
+        user_agent: 'vitest',
+        exception_note: null,
+      },
+      {
+        id: 'e-out-nv2',
+        organization_id: state.organizationId,
+        employee_id: MOCK_EMP2_ID,
+        shift_id: 's-nv2-reconcile',
+        event: 'check_out',
+        occurred_at: '2026-12-04T18:00:00+07:00',
+        client_occurred_at: '2026-12-04T18:00:00+07:00',
+        latitude: SHOP_LAT,
+        longitude: SHOP_LNG,
+        accuracy_meters: 10,
+        distance_meters: 0,
+        within_geofence: true,
+        device_id: null,
+        idempotency_key: 'k-out-nv2',
+        user_agent: 'vitest',
+        exception_note: null,
+      },
+    );
+
+    await signIn('QL01', '123456');
+    const period = await refreshPayrollPeriod();
+    const lines = await fetchPayrollLines(period!.id);
+
+    const nv1Line = lines.find((l) => l.employee_id === MOCK_EMP1_ID)!;
+    expect(nv1Line.base_amount).toBe(475000);
+    expect(nv1Line.overtime_amount).toBe(75000);
+    expect(nv1Line.pending_amount).toBe(25000);
+    expect(nv1Line.gross_amount).toBe(475000);
+    expect(nv1Line.confidence).toBe('pending');
+
+    const nv2Line = lines.find((l) => l.employee_id === MOCK_EMP2_ID)!;
+    expect(nv2Line.base_amount).toBe(4012500);
+    expect(nv2Line.overtime_amount).toBe(112500);
+    expect(nv2Line.gross_amount).toBe(4012500);
+    expect(nv2Line.confidence).toBe('ready');
+  });
+
+  it('TC07: Employee can read only their own profile, shifts, and payroll line and cannot invoke manager actions', async () => {
+    await signIn('QL01', '123456');
+    await saveWeeklyShifts(
+      getMockState().organizationId,
+      MOCK_OWNER_ID,
+      [
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-07T08:00:00+07:00',
+          ends_at: '2026-12-07T12:00:00+07:00',
+        },
+        {
+          employee_id: MOCK_EMP2_ID,
+          location_id: null,
+          starts_at: '2026-12-07T12:00:00+07:00',
+          ends_at: '2026-12-07T16:00:00+07:00',
+        },
+      ],
+      '2026-12-07T00:00:00+07:00',
+      '2026-12-07T23:59:59+07:00',
+      [MOCK_EMP1_ID, MOCK_EMP2_ID],
+    );
+    const period = await refreshPayrollPeriod();
+    await signOut();
+
+    await signIn('NV01', '123456');
+    const visibleStaff = await fetchStaffProfiles();
+    expect(visibleStaff).toHaveLength(1);
+    expect(visibleStaff[0].id).toBe(MOCK_EMP1_ID);
+
+    const visibleLines = await fetchPayrollLines(period!.id);
+    expect(visibleLines).toHaveLength(1);
+    expect(visibleLines[0].employee_id).toBe(MOCK_EMP1_ID);
+
+    const visibleShifts = await fetchShiftsForRange(
+      getMockState().organizationId,
+      '2026-12-07T00:00:00+07:00',
+      '2026-12-07T23:59:59+07:00',
+    );
+    expect(visibleShifts).toHaveLength(1);
+    expect(visibleShifts[0].employee_id).toBe(MOCK_EMP1_ID);
+
+    expect(await fetchPendingApprovals(getMockState().organizationId)).toHaveLength(0);
+    await expect(refreshPayrollPeriod()).rejects.toThrow('PERMISSION_DENIED_NOT_MANAGER');
+    await expect(lockPayroll(period!.id)).rejects.toThrow('PERMISSION_DENIED_NOT_MANAGER');
+    await expect(updateStaffProfile(MOCK_EMP2_ID, { monthly_salary: 999 })).rejects.toThrow(
+      'PERMISSION_DENIED_NOT_MANAGER',
+    );
+  });
+
+  it('TC08: Locked payroll period preserves historical snapshot even after wage changes and reopen', async () => {
+    const state = getMockState();
+    state.shifts.push({
+      id: 's-lock-test',
+      organization_id: state.organizationId,
+      employee_id: MOCK_EMP1_ID,
+      location_id: state.location.id,
+      starts_at: '2026-12-04T08:00:00+07:00',
+      ends_at: '2026-12-04T16:00:00+07:00',
+      break_minutes: 0,
+      note: '8h hoàn chỉnh',
+      status: 'completed',
+      regular_minutes: 480,
+      overtime_minutes: 0,
+      pending_minutes: 0,
+      source: 'manual',
+    });
+    state.attendanceEvents.push(
+      {
+        id: 'e-in-lock',
+        organization_id: state.organizationId,
+        employee_id: MOCK_EMP1_ID,
+        shift_id: 's-lock-test',
+        event: 'check_in',
+        occurred_at: '2026-12-04T08:00:00+07:00',
+        client_occurred_at: '2026-12-04T08:00:00+07:00',
+        latitude: SHOP_LAT,
+        longitude: SHOP_LNG,
+        accuracy_meters: 10,
+        distance_meters: 0,
+        within_geofence: true,
+        device_id: null,
+        idempotency_key: 'k-in-lock',
+        user_agent: 'vitest',
+        exception_note: null,
+      },
+      {
+        id: 'e-out-lock',
+        organization_id: state.organizationId,
+        employee_id: MOCK_EMP1_ID,
+        shift_id: 's-lock-test',
+        event: 'check_out',
+        occurred_at: '2026-12-04T16:00:00+07:00',
+        client_occurred_at: '2026-12-04T16:00:00+07:00',
+        latitude: SHOP_LAT,
+        longitude: SHOP_LNG,
+        accuracy_meters: 10,
+        distance_meters: 0,
+        within_geofence: true,
+        device_id: null,
+        idempotency_key: 'k-out-lock',
+        user_agent: 'vitest',
+        exception_note: null,
+      },
+    );
+
+    await signIn('QL01', '123456');
+    const period = await refreshPayrollPeriod();
+    const locked = await lockPayroll(period!.id);
+    expect(locked?.status).toBe('locked');
+
+    // Change NV01 hourly rate from 25,000 to 35,000 AFTER lock & simulate reopening
+    await updateStaffProfile(MOCK_EMP1_ID, {
+      payroll_type: 'hourly',
+      hourly_rate: 35000,
+      effective_date: '2026-12-08',
+    });
+
+    await refreshPayrollPeriod(period!.id);
+    const linesAfter = await fetchPayrollLines(period!.id);
+    const nv1Locked = linesAfter.find((l) => l.employee_id === MOCK_EMP1_ID)!;
+    expect(nv1Locked.is_locked).toBe(true);
+    expect(nv1Locked.snapshot_rate).toBe(25000);
+    expect(nv1Locked.gross_amount).toBe(200000);
+    await signOut();
+
+    // Locked period also refuses late punches on shifts inside it
+    await signIn('NV01', '123456');
+    setMockNow('2026-12-04T08:00:00+07:00');
+    await expect(
+      recordAttendance({
+        organizationId: state.organizationId,
+        employeeId: MOCK_EMP1_ID,
+        shiftId: 's-lock-test',
+        event: 'check_in',
+        lat: SHOP_LAT,
+        lng: SHOP_LNG,
+        accuracy: 10,
+      }),
+    ).rejects.toThrow('PAYROLL_PERIOD_LOCKED');
+  });
+});
