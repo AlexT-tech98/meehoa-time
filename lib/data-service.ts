@@ -59,6 +59,7 @@ export interface DbShift {
   regular_minutes: number;
   overtime_minutes: number;
   pending_minutes: number;
+  is_holiday?: boolean;
   source: string;
 }
 
@@ -98,9 +99,11 @@ export interface DbPayrollLine {
   employee_id: string;
   regular_minutes: number;
   overtime_minutes: number;
+  holiday_minutes?: number;
   pending_minutes: number;
   base_amount: number;
   overtime_amount?: number;
+  holiday_amount?: number;
   adjustment_amount: number;
   pending_amount: number;
   gross_amount: number;
@@ -109,6 +112,18 @@ export interface DbPayrollLine {
   snapshot_payroll_type?: 'hourly' | 'monthly' | null;
   snapshot_rate?: number | null;
   locked_at?: string | null;
+}
+
+export interface DbOvertimeRequest {
+  id: string;
+  organization_id: string;
+  shift_id: string;
+  employee_id: string;
+  requested_minutes: number;
+  approved_minutes: number | null;
+  reason: string | null;
+  status: 'open' | 'submitted' | 'approved' | 'rejected' | 'cancelled';
+  created_at: string;
 }
 
 export interface ApprovalItemData {
@@ -168,7 +183,7 @@ export function registerMockAdapter(adapter: MockAcceptanceAdapter | null): void
 
 export function isMockAcceptanceEnabled(): boolean {
   if (injectedMockAdapter) return true;
-  if (import.meta.env?.DEV && import.meta.env?.VITE_MOCK_ACCEPTANCE === '1') {
+  if (import.meta.env.VITE_MOCK_ACCEPTANCE === '1') {
     return true;
   }
   return false;
@@ -176,7 +191,7 @@ export function isMockAcceptanceEnabled(): boolean {
 
 async function getMockAdapter(): Promise<MockAcceptanceAdapter | null> {
   if (injectedMockAdapter) return injectedMockAdapter;
-  if (import.meta.env.DEV && import.meta.env.VITE_MOCK_ACCEPTANCE === '1') {
+  if (import.meta.env.VITE_MOCK_ACCEPTANCE === '1') {
     if (!cachedDevAdapter) {
       const mod = await import('./mock-acceptance-store');
       cachedDevAdapter = mod.createMockAdapter();
@@ -318,6 +333,14 @@ export async function signIn(loginId: string, pass: string) {
   });
   if (error) throw error;
   return data;
+}
+
+export async function signInMockDemo(employeeCode: string) {
+  const mock = await getMockAdapter();
+  if (!mock) {
+    throw new Error('MOCK_DISABLED');
+  }
+  return mock.signInDemo(employeeCode);
 }
 
 export async function signOut() {
@@ -767,6 +790,7 @@ export async function saveWeeklyShifts(
     starts_at: string;
     ends_at: string;
     note?: string;
+    is_holiday?: boolean;
   }>,
   rangeStartIso: string,
   rangeEndIso: string,
@@ -852,6 +876,7 @@ export async function saveWeeklyShifts(
       starts_at: s.starts_at,
       ends_at: s.ends_at,
       note: s.note || null,
+      is_holiday: s.is_holiday ?? false,
       status: 'scheduled' as const,
       regular_minutes: 0,
       overtime_minutes: 0,
@@ -952,6 +977,44 @@ export async function submitExplanation(input: {
     status: 'submitted',
   });
   if (error) throw error;
+}
+
+export async function fetchShiftOvertimeRequest(
+  shiftId: string,
+): Promise<DbOvertimeRequest | null> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.fetchShiftOvertimeRequest(shiftId);
+  if (!hasSupabase || !supabase) return null;
+
+  const { data, error } = await supabase
+    .from('overtime_requests')
+    .select('id, organization_id, shift_id, employee_id, requested_minutes, approved_minutes, reason, status, created_at')
+    .eq('shift_id', shiftId)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (error || !data) return null;
+  return data as DbOvertimeRequest;
+}
+
+export async function submitOvertimeRequest(input: {
+  shiftId: string;
+  requestedMinutes: number;
+  reason?: string;
+}): Promise<DbOvertimeRequest> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.submitOvertimeRequest(input);
+  if (!hasSupabase || !supabase) throw new Error('Supabase client unavailable');
+
+  const { data, error } = await supabase.rpc('submit_overtime_request', {
+    p_shift_id: input.shiftId,
+    p_requested_minutes: input.requestedMinutes,
+    p_reason: input.reason?.trim() || null,
+  });
+
+  if (error) throw error;
+  return data as DbOvertimeRequest;
 }
 
 export async function fetchPendingApprovals(

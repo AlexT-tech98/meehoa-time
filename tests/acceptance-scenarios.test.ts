@@ -5,6 +5,7 @@ import {
   fetchMyExceptions,
   fetchPayrollLines,
   fetchPendingApprovals,
+  fetchShiftOvertimeRequest,
   fetchShiftsForRange,
   fetchStaffProfiles,
   lockPayroll,
@@ -16,8 +17,10 @@ import {
   signIn,
   signOut,
   submitExplanation,
+  submitOvertimeRequest,
   updateStaffProfile,
 } from '../lib/data-service';
+import { formatExtraAfterShiftWarning } from '../lib/time-engine';
 import {
   createMockAdapter,
   getMockState,
@@ -248,6 +251,11 @@ describe('MEEHOA TIME Recovery - Mock Acceptance Suite (TC01-TC08)', () => {
       lng: SHOP_LNG,
       accuracy: 10,
     });
+    await submitOvertimeRequest({
+      shiftId: shift1!.id,
+      requestedMinutes: 120,
+      reason: 'Ở lại gói hoa đơn lớn',
+    });
 
     // Day 2: 1h OT (+60m)
     setMockNow('2026-12-07T08:00:00+07:00');
@@ -270,6 +278,11 @@ describe('MEEHOA TIME Recovery - Mock Acceptance Suite (TC01-TC08)', () => {
       lat: SHOP_LAT,
       lng: SHOP_LNG,
       accuracy: 10,
+    });
+    await submitOvertimeRequest({
+      shiftId: shift2!.id,
+      requestedMinutes: 60,
+      reason: 'Kiểm tồn cuối ngày',
     });
     await signOut();
 
@@ -716,5 +729,165 @@ describe('MEEHOA TIME Recovery - Mock Acceptance Suite (TC01-TC08)', () => {
         accuracy: 10,
       }),
     ).rejects.toThrow('PAYROLL_PERIOD_LOCKED');
+  });
+
+  it('TC09: Ca 4h đi trễ 4p + ra muộn 20p: đủ 4h công thường, cảnh báo 20p, tách ngày lễ & chờ xác nhận khi quên chấm ra', async () => {
+    await signIn('QL01', '123456');
+    await saveWeeklyShifts(
+      getMockState().organizationId,
+      MOCK_OWNER_ID,
+      [
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-05T08:00:00+07:00',
+          ends_at: '2026-12-05T12:00:00+07:00',
+          note: 'Ca sáng 4h thường',
+        },
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-06T08:00:00+07:00',
+          ends_at: '2026-12-06T12:00:00+07:00',
+          note: 'Ca sáng ngày lễ',
+          is_holiday: true,
+        },
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-07T08:00:00+07:00',
+          ends_at: '2026-12-07T12:00:00+07:00',
+          note: 'Ca quên check-out',
+        },
+      ],
+      '2026-12-01T00:00:00+07:00',
+      '2026-12-10T23:59:59+07:00',
+      [MOCK_EMP1_ID],
+    );
+    await signOut();
+
+    // Shift 1: 4m late (<= 5m grace) + 20m late check-out
+    await signIn('NV01', '123456');
+    setMockNow('2026-12-05T08:04:00+07:00');
+    const shift1 = await fetchAttendanceShift(MOCK_EMP1_ID);
+    const inEvt = await recordAttendance({
+      organizationId: getMockState().organizationId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: shift1!.id,
+      event: 'check_in',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    expect(inEvt.occurred_at).toBe('2026-12-05T01:04:00.000Z');
+
+    setMockNow('2026-12-05T12:20:00+07:00');
+    const outEvt = await recordAttendance({
+      organizationId: getMockState().organizationId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: shift1!.id,
+      event: 'check_out',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    expect(outEvt.occurred_at).toBe('2026-12-05T05:20:00.000Z');
+
+    const extraMins = Math.floor(
+      (new Date(outEvt.occurred_at).getTime() - new Date(shift1!.ends_at).getTime()) / 60000,
+    );
+    expect(extraMins).toBe(20);
+    expect(formatExtraAfterShiftWarning(extraMins)).toBe(
+      'Bạn làm thêm 20 phút so với ca đã xếp. Nếu được yêu cầu ở lại hoặc có tăng ca, hãy gửi yêu cầu tăng ca để quản lý duyệt.',
+    );
+
+    const updatedShift1 = getMockState().shifts.find((s) => s.id === shift1!.id)!;
+    expect(updatedShift1.regular_minutes).toBe(240);
+    expect(updatedShift1.overtime_minutes).toBe(0);
+    expect(updatedShift1.pending_minutes).toBe(0);
+    expect(await fetchShiftOvertimeRequest(shift1!.id)).toBeNull();
+
+    // Reject requesting more than actual extra minutes (25 > 20)
+    await expect(
+      submitOvertimeRequest({ shiftId: shift1!.id, requestedMinutes: 25, reason: 'Quá số phút' }),
+    ).rejects.toThrow('OT_EXCEEDS_ACTUAL_EXTRA_MINUTES');
+
+    // Submit exact 20 minutes -> pending approval, still NOT in regular/approved pay
+    const otReq = await submitOvertimeRequest({
+      shiftId: shift1!.id,
+      requestedMinutes: 20,
+      reason: 'Khách đặt lẵng hoa gấp',
+    });
+    expect(otReq.requested_minutes).toBe(20);
+    expect(otReq.status).toBe('submitted');
+
+    // Holiday shift 2: exact 4h worked on holiday
+    setMockNow('2026-12-06T08:00:00+07:00');
+    const shift2 = await fetchAttendanceShift(MOCK_EMP1_ID);
+    await recordAttendance({
+      organizationId: getMockState().organizationId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: shift2!.id,
+      event: 'check_in',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    setMockNow('2026-12-06T12:00:00+07:00');
+    await recordAttendance({
+      organizationId: getMockState().organizationId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: shift2!.id,
+      event: 'check_out',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+
+    // Shift 3: check_in only, missing check_out
+    setMockNow('2026-12-07T08:00:00+07:00');
+    const shift3 = await fetchAttendanceShift(MOCK_EMP1_ID);
+    await recordAttendance({
+      organizationId: getMockState().organizationId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: shift3!.id,
+      event: 'check_in',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    await signOut();
+
+    // Manager refreshes payroll at 16:00 on 2026-12-07
+    await signIn('QL01', '123456');
+    setMockNow('2026-12-07T16:00:00+07:00');
+    const period = await refreshPayrollPeriod();
+    let lines = await fetchPayrollLines(period!.id);
+    let nv1 = lines.find((l) => l.employee_id === MOCK_EMP1_ID)!;
+
+    // 4h (shift1) + 4h (shift2) = 8h regular = 200,000đ; 20m OT pending NOT in pay; 4h holiday separated with 0đ multiplier
+    expect(nv1.regular_minutes).toBe(480);
+    expect(nv1.overtime_minutes).toBe(0);
+    expect(nv1.holiday_minutes).toBe(240);
+    expect(nv1.holiday_amount).toBe(0);
+    // 20m pending OT + 240m missing check-out confirmation = 260m
+    expect(nv1.pending_minutes).toBe(260);
+    expect(nv1.gross_amount).toBe(200000);
+    expect(nv1.confidence).toBe('pending');
+
+    // Missing check-out created exception (waiting confirmation), NOT OT request
+    const missingExc = getMockState().attendanceExceptions.find((e) => e.shift_id === shift3!.id);
+    expect(missingExc?.kind).toBe('missing_check_out');
+    expect(getMockState().overtimeRequests.some((o) => o.shift_id === shift3!.id)).toBe(false);
+
+    // Approve the 20m OT request -> approved OT moves from pending to overtime_minutes
+    const approvals = await fetchPendingApprovals(getMockState().organizationId);
+    const otApproval = approvals.find((a) => a.id === otReq.id)!;
+    await reviewApproval(otApproval, true, MOCK_OWNER_ID, getMockState().organizationId);
+    await refreshPayrollPeriod(period!.id);
+    lines = await fetchPayrollLines(period!.id);
+    nv1 = lines.find((l) => l.employee_id === MOCK_EMP1_ID)!;
+    expect(nv1.overtime_minutes).toBe(20);
+    expect(nv1.pending_minutes).toBe(240); // only missing check-out remains pending
   });
 });

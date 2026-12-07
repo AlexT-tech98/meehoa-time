@@ -87,8 +87,13 @@ end $$;
 -- 2. Schema additions & performance indexes
 -- -----------------------------------------------------------------------------
 
+alter table public.shifts
+  add column if not exists is_holiday boolean not null default false;
+
 alter table public.payroll_lines
-  add column if not exists overtime_amount numeric(14,2) not null default 0;
+  add column if not exists overtime_amount numeric(14,2) not null default 0,
+  add column if not exists holiday_minutes integer not null default 0,
+  add column if not exists holiday_amount numeric(14,2) not null default 0;
 
 create index if not exists attendance_events_shift_event_time_idx
   on public.attendance_events(shift_id, event, occurred_at desc);
@@ -535,9 +540,10 @@ declare
   v_within_geofence boolean;
   v_late_minutes integer := 0;
   v_early_minutes integer := 0;
-  v_ot_minutes integer := 0;
   v_regular_minutes integer := 0;
-  v_existing_ot uuid;
+  v_grace integer := 5;
+  v_effective_start timestamptz;
+  v_effective_end timestamptz;
 begin
   if v_uid is null then
     raise exception 'AUTH_REQUIRED';
@@ -667,10 +673,12 @@ begin
     p_user_agent, p_note
   ) returning * into v_event;
 
+  v_grace := coalesce(v_settings.grace_minutes, 5);
+
   if p_event = 'check_in'::public.event_type then
     v_late_minutes := greatest(0, floor(extract(epoch from (v_now - v_shift.starts_at)) / 60)::integer);
 
-    if v_late_minutes > coalesce(v_settings.grace_minutes, 5) then
+    if v_late_minutes > v_grace then
       insert into public.attendance_exceptions (
         organization_id, employee_id, shift_id, kind, status, minutes
       ) values (
@@ -685,7 +693,10 @@ begin
 
     update public.shifts
     set status = 'in_progress'::public.shift_status,
-        payable_start = greatest(v_now, starts_at),
+        payable_start = case
+          when v_late_minutes <= v_grace then starts_at
+          else greatest(v_now, starts_at)
+        end,
         updated_at = v_now
     where id = v_shift.id;
   else
@@ -701,15 +712,23 @@ begin
       raise exception 'CHECK_IN_REQUIRED';
     end if;
 
+    v_late_minutes := greatest(0, floor(extract(epoch from (v_check_in.occurred_at - v_shift.starts_at)) / 60)::integer);
+    v_early_minutes := greatest(0, floor(extract(epoch from (v_shift.ends_at - v_now)) / 60)::integer);
+
+    -- Up to 5m late still counts full scheduled shift if remaining shift conditions are met (no early leave)
+    if v_late_minutes <= v_grace and v_early_minutes = 0 then
+      v_effective_start := v_shift.starts_at;
+    else
+      v_effective_start := greatest(v_check_in.occurred_at, v_shift.starts_at);
+    end if;
+    v_effective_end := least(v_now, v_shift.ends_at);
+
     v_regular_minutes := greatest(
       0,
-      floor(extract(epoch from (
-        least(v_now, v_shift.ends_at) - greatest(v_check_in.occurred_at, v_shift.starts_at)
-      )) / 60)::integer - coalesce(v_shift.break_minutes, 0)
+      floor(extract(epoch from (v_effective_end - v_effective_start)) / 60)::integer - coalesce(v_shift.break_minutes, 0)
     );
 
-    v_early_minutes := greatest(0, floor(extract(epoch from (v_shift.ends_at - v_now)) / 60)::integer);
-    if v_early_minutes > coalesce(v_settings.grace_minutes, 5) then
+    if v_early_minutes > v_grace then
       insert into public.attendance_exceptions (
         organization_id, employee_id, shift_id, kind, status, minutes
       ) values (
@@ -722,73 +741,17 @@ begin
           resolved_at = null;
     end if;
 
-    v_ot_minutes := greatest(0, floor(extract(epoch from (v_now - v_shift.ends_at)) / 60)::integer);
-
-    if v_ot_minutes > coalesce(v_settings.grace_minutes, 5) then
-      if coalesce(v_settings.require_ot_approval, true) then
-        select o.id into v_existing_ot
-        from public.overtime_requests o
-        where o.shift_id = v_shift.id
-          and o.employee_id = v_uid
-          and o.status in ('open'::public.approval_status, 'submitted'::public.approval_status)
-        order by o.created_at desc
-        limit 1;
-
-        if v_existing_ot is null then
-          insert into public.overtime_requests (
-            organization_id, shift_id, employee_id, requested_minutes, reason, status
-          ) values (
-            v_shift.organization_id, v_shift.id, v_uid, v_ot_minutes,
-            'Tự động ghi nhận từ check-out muộn', 'submitted'::public.approval_status
-          );
-        else
-          update public.overtime_requests
-          set requested_minutes = v_ot_minutes
-          where id = v_existing_ot;
-        end if;
-
-        insert into public.attendance_exceptions (
-          organization_id, employee_id, shift_id, kind, status, minutes
-        ) values (
-          v_shift.organization_id, v_uid, v_shift.id,
-          'unscheduled_overtime'::public.exception_type, 'open'::public.approval_status, v_ot_minutes
-        )
-        on conflict (shift_id, kind) do update
-        set minutes = excluded.minutes,
-            status = 'open'::public.approval_status,
-            resolved_at = null;
-
-        update public.shifts
-        set status = 'completed'::public.shift_status,
-            payable_start = greatest(v_check_in.occurred_at, starts_at),
-            payable_end = least(v_now, ends_at),
-            regular_minutes = v_regular_minutes,
-            overtime_minutes = 0,
-            pending_minutes = v_ot_minutes,
-            updated_at = v_now
-        where id = v_shift.id;
-      else
-        update public.shifts
-        set status = 'completed'::public.shift_status,
-            payable_start = greatest(v_check_in.occurred_at, starts_at),
-            payable_end = least(v_now, ends_at),
-            regular_minutes = v_regular_minutes,
-            overtime_minutes = v_ot_minutes,
-            pending_minutes = 0,
-            updated_at = v_now
-        where id = v_shift.id;
-      end if;
-    else
-      update public.shifts
-      set status = 'completed'::public.shift_status,
-          payable_start = greatest(v_check_in.occurred_at, starts_at),
-          payable_end = least(v_now, ends_at),
-          regular_minutes = v_regular_minutes,
-          overtime_minutes = 0,
-          pending_minutes = 0,
-          updated_at = v_now
-      where id = v_shift.id;
-    end if;
+    -- Preserve raw check-out in attendance_events without rounding or auto-adding out-of-shift time.
+    -- Extra minutes after scheduled ends_at require explicit employee OT request + manager approval.
+    update public.shifts
+    set status = 'completed'::public.shift_status,
+        payable_start = v_effective_start,
+        payable_end = v_effective_end,
+        regular_minutes = v_regular_minutes,
+        overtime_minutes = 0,
+        pending_minutes = 0,
+        updated_at = v_now
+    where id = v_shift.id;
   end if;
 
   insert into public.audit_logs (
@@ -812,8 +775,121 @@ grant execute on function public.capture_attendance(
 ) to authenticated;
 
 -- -----------------------------------------------------------------------------
--- 6. Manager approvals: OT, Explanations, Attendance Exceptions
+-- 6. Employee explicit OT request & Manager approvals: OT, Explanations, Exceptions
 -- -----------------------------------------------------------------------------
+
+create or replace function public.submit_overtime_request(
+  p_shift_id uuid,
+  p_requested_minutes integer,
+  p_reason text default null
+)
+returns public.overtime_requests
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_uid uuid := (select auth.uid());
+  v_profile public.profiles%rowtype;
+  v_shift public.shifts%rowtype;
+  v_check_in public.attendance_events%rowtype;
+  v_check_out public.attendance_events%rowtype;
+  v_extra_minutes integer := 0;
+  v_existing uuid;
+  v_result public.overtime_requests%rowtype;
+begin
+  if v_uid is null then
+    raise exception 'AUTH_REQUIRED';
+  end if;
+
+  select * into v_profile
+  from public.profiles p
+  where p.id = v_uid and p.active = true;
+  if not found then
+    raise exception 'PROFILE_INACTIVE_OR_MISSING';
+  end if;
+
+  select * into v_shift
+  from public.shifts s
+  where s.id = p_shift_id
+    and s.employee_id = v_uid
+    and s.organization_id = v_profile.organization_id
+  for update;
+  if not found or v_shift.status = 'cancelled'::public.shift_status then
+    raise exception 'SHIFT_NOT_FOUND_OR_ACCESS_DENIED';
+  end if;
+
+  if private.is_shift_in_locked_period(v_shift.organization_id, v_shift.starts_at) then
+    raise exception 'PAYROLL_PERIOD_LOCKED';
+  end if;
+
+  select * into v_check_in
+  from public.attendance_events a
+  where a.shift_id = v_shift.id
+    and a.employee_id = v_uid
+    and a.event = 'check_in'::public.event_type
+  order by a.occurred_at asc
+  limit 1;
+
+  select * into v_check_out
+  from public.attendance_events a
+  where a.shift_id = v_shift.id
+    and a.employee_id = v_uid
+    and a.event = 'check_out'::public.event_type
+  order by a.occurred_at desc
+  limit 1;
+
+  if v_check_in.id is null or v_check_out.id is null then
+    raise exception 'SHIFT_NOT_COMPLETED';
+  end if;
+
+  v_extra_minutes := greatest(0, floor(extract(epoch from (v_check_out.occurred_at - v_shift.ends_at)) / 60)::integer);
+  if v_extra_minutes <= 0 then
+    raise exception 'NO_EXTRA_OVERTIME_DETECTED';
+  end if;
+
+  if p_requested_minutes is null or p_requested_minutes <= 0 or p_requested_minutes > v_extra_minutes then
+    raise exception 'OT_EXCEEDS_ACTUAL_EXTRA_MINUTES';
+  end if;
+
+  select o.id into v_existing
+  from public.overtime_requests o
+  where o.shift_id = v_shift.id
+    and o.employee_id = v_uid
+    and o.status in ('open'::public.approval_status, 'submitted'::public.approval_status, 'approved'::public.approval_status)
+  limit 1;
+  if found then
+    raise exception 'OT_REQUEST_ALREADY_EXISTS';
+  end if;
+
+  insert into public.overtime_requests (
+    organization_id, shift_id, employee_id, requested_minutes, reason, status
+  ) values (
+    v_shift.organization_id, v_shift.id, v_uid, p_requested_minutes,
+    coalesce(nullif(trim(p_reason), ''), 'Yêu cầu tăng ca sau ca'),
+    'submitted'::public.approval_status
+  )
+  returning * into v_result;
+
+  update public.shifts
+  set pending_minutes = p_requested_minutes,
+      updated_at = now()
+  where id = v_shift.id;
+
+  insert into public.audit_logs (
+    organization_id, actor_id, action, entity_type, entity_id, after_data, metadata
+  ) values (
+    v_shift.organization_id, v_uid, 'submit_overtime_request',
+    'overtime_requests', v_result.id::text, to_jsonb(v_result),
+    jsonb_build_object('shift_id', v_shift.id, 'actual_extra_minutes', v_extra_minutes)
+  );
+
+  return v_result;
+end;
+$$;
+
+revoke execute on function public.submit_overtime_request(uuid, integer, text) from public, anon;
+grant execute on function public.submit_overtime_request(uuid, integer, text) to authenticated;
 
 create or replace function public.review_overtime(
   p_ot_id uuid,
@@ -1274,6 +1350,7 @@ begin
       s.employee_id,
       coalesce(sum(s.regular_minutes), 0)::integer as regular_minutes,
       coalesce(sum(s.overtime_minutes), 0)::integer as overtime_minutes,
+      coalesce(sum(case when s.is_holiday then s.regular_minutes else 0 end), 0)::integer as holiday_minutes,
       coalesce(sum(
         case
           when exists (
@@ -1330,6 +1407,7 @@ begin
       p.organization_id,
       coalesce(sc.regular_minutes, 0) as regular_minutes,
       coalesce(sc.overtime_minutes, 0) as overtime_minutes,
+      coalesce(sc.holiday_minutes, 0) as holiday_minutes,
       coalesce(sc.pending_minutes, 0) as pending_minutes,
       coalesce(ac.adjustment_amount, 0)::numeric(14,2) as adjustment_amount,
       case
@@ -1344,6 +1422,7 @@ begin
             ) * p.monthly_salary
           )
       end as regular_amount,
+      -- Trial OT calculation pending owner finalization of OT multiplier and odd-minute payment policy
       case
         when p.payroll_type = 'hourly'::public.payroll_type then
           round((coalesce(sc.overtime_minutes, 0) / 60.0) * p.hourly_rate * 1.5)
@@ -1354,6 +1433,7 @@ begin
             * 1.5
           )
       end as overtime_amount,
+      0::numeric(14,2) as holiday_amount,
       case
         when p.payroll_type = 'hourly'::public.payroll_type then
           round((coalesce(sc.pending_minutes, 0) / 60.0) * p.hourly_rate)
@@ -1373,8 +1453,8 @@ begin
   )
   insert into public.payroll_lines(
     period_id, organization_id, employee_id,
-    regular_minutes, overtime_minutes, pending_minutes,
-    base_amount, overtime_amount, adjustment_amount, pending_amount, confidence
+    regular_minutes, overtime_minutes, holiday_minutes, pending_minutes,
+    base_amount, overtime_amount, holiday_amount, adjustment_amount, pending_amount, confidence
   )
   select
     v_period.id,
@@ -1382,9 +1462,11 @@ begin
     s.employee_id,
     s.regular_minutes,
     s.overtime_minutes,
+    s.holiday_minutes,
     s.pending_minutes,
     (s.regular_amount + s.overtime_amount),
     s.overtime_amount,
+    s.holiday_amount,
     s.adjustment_amount,
     s.pending_amount,
     case when s.has_pending then 'pending' else 'ready' end
@@ -1392,9 +1474,11 @@ begin
   on conflict (period_id, employee_id) do update
   set regular_minutes = excluded.regular_minutes,
       overtime_minutes = excluded.overtime_minutes,
+      holiday_minutes = excluded.holiday_minutes,
       pending_minutes = excluded.pending_minutes,
       base_amount = excluded.base_amount,
       overtime_amount = excluded.overtime_amount,
+      holiday_amount = excluded.holiday_amount,
       adjustment_amount = excluded.adjustment_amount,
       pending_amount = excluded.pending_amount,
       confidence = excluded.confidence;
@@ -1451,7 +1535,11 @@ begin
         'standard_daily_hours', s.standard_daily_hours,
         'rounding_minutes', s.rounding_minutes,
         'grace_minutes', s.grace_minutes,
-        'ot_multiplier', 1.5
+        'grace_full_shift_on_complete', true,
+        'ot_multiplier', 1.5,
+        'holiday_multiplier', null,
+        'ot_multiplier_policy', 'trial_pending_owner_approval',
+        'odd_ot_minute_policy', 'exact_trial_pending_owner_approval'
       ),
       is_locked = true,
       locked_at = now()

@@ -30,10 +30,11 @@ import {
 } from 'lucide-react';
 import { hasSupabase, supabase } from '@/lib/supabase';
 import { Switch } from '@/components/ui/switch';
-import { distanceMeters } from '@/lib/time-engine';
+import { distanceMeters, formatExtraAfterShiftWarning } from '@/lib/time-engine';
 import {
   getSession,
   signIn,
+  signInMockDemo,
   signOut,
   fetchProfile,
   fetchStaffProfiles,
@@ -49,6 +50,8 @@ import {
   saveWeeklyShifts,
   fetchMyExceptions,
   submitExplanation,
+  fetchShiftOvertimeRequest,
+  submitOvertimeRequest,
   fetchPendingApprovals,
   reviewApproval,
   fetchCurrentPayrollPeriod,
@@ -61,6 +64,7 @@ import {
   bulkProvisionStaff,
   resetStaffPassword,
   ApprovalItemData,
+  DbOvertimeRequest,
   DbPayrollLine,
   DbPayrollPeriod,
   DbProfile,
@@ -247,6 +251,24 @@ function LoginScreen({
     }
   };
 
+  const handleDemoRoleLogin = async (employeeCode: string) => {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const data = await signInMockDemo(employeeCode);
+      if (data?.session?.user) {
+        const prof = await fetchProfile(data.session.user.id);
+        if (prof) {
+          onLoginSuccess(mapDbProfileToUser(prof, storeName));
+        }
+      }
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Không vào nhanh được tài khoản thử');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-[#fffaf5] flex flex-col justify-center items-center px-4 py-12 relative overflow-hidden">
       <div className="absolute -top-32 -left-32 w-96 h-96 bg-emerald-100/60 rounded-full blur-3xl pointer-events-none" />
@@ -269,6 +291,31 @@ function LoginScreen({
         </div>
 
         <div className="rounded-[32px] border border-emerald-100 bg-white/95 p-8 shadow-xl backdrop-blur-md">
+          {import.meta.env.VITE_MOCK_ACCEPTANCE === '1' && (
+            <div className="mb-5 rounded-2xl border border-amber-200 bg-amber-50/90 p-3.5">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-amber-800">
+                Chế độ xem thử dữ liệu giả — chọn vai trò vào nhanh
+              </p>
+              <div className="mt-2.5 grid grid-cols-3 gap-2">
+                {[
+                  { code: 'QL01', label: 'Quản lý (QL01)' },
+                  { code: 'NV01', label: 'NV giờ (NV01)' },
+                  { code: 'NV02', label: 'NV tháng (NV02)' },
+                ].map((demo) => (
+                  <button
+                    key={demo.code}
+                    type="button"
+                    disabled={loading}
+                    onClick={() => void handleDemoRoleLogin(demo.code)}
+                    className="rounded-xl border border-amber-300 bg-white px-2 py-2 text-[11px] font-bold text-amber-900 hover:bg-amber-100 transition disabled:opacity-60 cursor-pointer"
+                  >
+                    {demo.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="mb-6">
             <h2 className="text-lg font-bold text-foreground">Đăng nhập hệ thống</h2>
             <p className="text-xs text-muted-foreground mt-0.5">
@@ -343,7 +390,9 @@ function LoginScreen({
         </div>
 
         <div className="mt-6 text-center text-[11px] text-muted-foreground">
-          Được bảo mật bởi Supabase Cloud (Singapore) · GPS Bán kính 120m
+          {import.meta.env.VITE_MOCK_ACCEPTANCE === '1'
+            ? 'Môi trường xem thử dữ liệu giả · Không nối kho thật'
+            : 'Được bảo mật bởi Supabase Cloud (Singapore) · GPS Bán kính 120m'}
         </div>
       </div>
     </div>
@@ -487,7 +536,7 @@ export default function Home() {
     });
 
     const client = supabase;
-    if (!hasSupabase || !client) return;
+    if (isMockAcceptanceEnabled() || !hasSupabase || !client) return;
 
     const { data: authSub } = client.auth.onAuthStateChange((_event, session) => {
       if (session?.user) {
@@ -547,7 +596,7 @@ export default function Home() {
   // Realtime subscription for live business sync
   useEffect(() => {
     const client = supabase;
-    if (!hasSupabase || !client || !activeUser?.organizationId) return;
+    if (isMockAcceptanceEnabled() || !hasSupabase || !client || !activeUser?.organizationId) return;
 
     const channel = client
       .channel('meehoa-live-sync')
@@ -1917,6 +1966,13 @@ function PayrollTab({
 
   return (
     <>
+      <div className="mb-4 rounded-2xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs text-amber-900">
+        <p className="font-bold">Lưu ý quy tắc tính thử (chưa chốt chính thức):</p>
+        <p className="mt-0.5 text-amber-800">
+          Phần <strong>Công theo ca</strong>, <strong>OT đã duyệt</strong> và <strong>Nhân lương ngày lễ</strong> được tách riêng. Hệ số ngày lễ, hệ số OT và cách trả phút lẻ sau duyệt đang ở chế độ thử nghiệm chờ chủ tiệm chốt trước khi chi trả thật.
+        </p>
+      </div>
+
       <div className="grid gap-3 sm:grid-cols-3">
         <div className="rounded-2xl border bg-card p-5 shadow-2xs">
           <p className="text-xs text-muted-foreground">
@@ -1973,8 +2029,10 @@ function PayrollTab({
 
             const regularMinutes = line?.regular_minutes || 0;
             const overtimeMinutes = line?.overtime_minutes || 0;
+            const holidayMinutes = line?.holiday_minutes || 0;
             const pendingMinutes = line?.pending_minutes || 0;
             const overtimeAmount = Number(line?.overtime_amount || 0);
+            const holidayAmount = Number(line?.holiday_amount || 0);
             const regularAmount = Math.max(0, Number(line?.base_amount || 0) - overtimeAmount);
             const adjustmentAmount = Number(line?.adjustment_amount || 0);
             const pendingAmountLine = Number(line?.pending_amount || 0);
@@ -2007,10 +2065,23 @@ function PayrollTab({
                     </div>
                     <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px]">
                       <span className="rounded-md bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-800">
-                        Giờ thường: {formatHours(regularMinutes)} ({formatMoney(regularAmount)})
+                        Công theo ca: {formatHours(regularMinutes)} ({formatMoney(regularAmount)})
                       </span>
                       <span className="rounded-md bg-blue-50 px-2 py-0.5 font-semibold text-blue-800">
                         OT đã duyệt: {formatHours(overtimeMinutes)} ({formatMoney(overtimeAmount)})
+                      </span>
+                      <span
+                        className={`rounded-md px-2 py-0.5 font-semibold ${
+                          holidayMinutes > 0
+                            ? 'bg-purple-50 text-purple-800'
+                            : 'bg-muted/70 text-muted-foreground'
+                        }`}
+                      >
+                        Nhân lương ngày lễ: {formatHours(holidayMinutes)} (
+                        {holidayMinutes > 0 && holidayAmount === 0
+                          ? 'Chưa chốt hệ số lễ'
+                          : formatMoney(holidayAmount)}
+                        )
                       </span>
                       <span
                         className={`rounded-md px-2 py-0.5 font-semibold ${
@@ -2065,6 +2136,13 @@ function PayrollTab({
   );
 }
 
+function formatPunchTime(iso: string) {
+  return new Date(iso).toLocaleTimeString('vi-VN', {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 function CheckinTab({
   activeUser,
   shopSettings,
@@ -2094,6 +2172,10 @@ function CheckinTab({
   const [checkedIn, setCheckedIn] = useState(false);
   const [checkInTime, setCheckInTime] = useState<string | null>(null);
   const [checkOutTime, setCheckOutTime] = useState<string | null>(null);
+  const [extraAfterShiftMinutes, setExtraAfterShiftMinutes] = useState(0);
+  const [shiftOtRequest, setShiftOtRequest] = useState<DbOvertimeRequest | null>(null);
+  const [otReason, setOtReason] = useState('');
+  const [submittingOt, setSubmittingOt] = useState(false);
   const [currentShift, setCurrentShift] = useState<Awaited<ReturnType<typeof fetchAttendanceShift>>>(null);
   const [myExceptions, setMyExceptions] = useState<EmployeeExceptionItem[]>([]);
   const [explainingId, setExplainingId] = useState<string | null>(null);
@@ -2106,82 +2188,82 @@ function CheckinTab({
   );
   const maxAccuracy = shopSettings.maxGpsAccuracy ?? 150;
   const activeUserId = activeUser.id;
-  const formatPunchTime = (iso: string) =>
-    new Date(iso).toLocaleTimeString('vi-VN', {
-      hour: '2-digit',
-      minute: '2-digit',
-    });
 
-  const refreshShiftState = async (employeeId: string) => {
-    try {
-      const shift = await fetchAttendanceShift(employeeId);
-      setCurrentShift(shift);
-      if (shift) {
-        const events = await fetchAttendanceForShift(shift.id);
-        const checkInEvt = events.find((e) => e.event === 'check_in');
-        const checkOutEvt = events.find((e) => e.event === 'check_out');
-        const latest = events[events.length - 1];
-        setCheckedIn(Boolean(checkInEvt && !checkOutEvt));
-        setCheckInTime(checkInEvt ? formatPunchTime(checkInEvt.occurred_at) : null);
-        setCheckOutTime(checkOutEvt ? formatPunchTime(checkOutEvt.occurred_at) : null);
-        if (latest?.latitude != null && latest?.longitude != null) {
-          setUserCoords({
-            lat: latest.latitude,
-            lng: latest.longitude,
-            accuracy: Math.round(latest.accuracy_meters || 0),
-          });
-        }
-        if (typeof latest?.distance_meters === 'number') {
-          setDistanceToShop(Math.round(latest.distance_meters));
-        }
-      } else {
-        setCheckedIn(false);
-        setCheckInTime(null);
-        setCheckOutTime(null);
+  const loadShiftSnapshot = useCallback(async (employeeId: string) => {
+    const shift = await fetchAttendanceShift(employeeId);
+    let isCheckedIn = false;
+    let inTime: string | null = null;
+    let outTime: string | null = null;
+    let extraMins = 0;
+    let otReq: DbOvertimeRequest | null = null;
+    let coords: { lat: number; lng: number; accuracy: number } | null = null;
+    let dist: number | null = null;
+
+    if (shift) {
+      const [events, existingOt] = await Promise.all([
+        fetchAttendanceForShift(shift.id),
+        fetchShiftOvertimeRequest(shift.id),
+      ]);
+      const checkInEvt = events.find((e) => e.event === 'check_in');
+      const checkOutEvt = events.find((e) => e.event === 'check_out');
+      const latest = events[events.length - 1];
+      isCheckedIn = Boolean(checkInEvt && !checkOutEvt);
+      inTime = checkInEvt ? formatPunchTime(checkInEvt.occurred_at) : null;
+      outTime = checkOutEvt ? formatPunchTime(checkOutEvt.occurred_at) : null;
+      otReq = existingOt;
+      if (checkOutEvt) {
+        const diffMs =
+          new Date(checkOutEvt.occurred_at).getTime() - new Date(shift.ends_at).getTime();
+        extraMins = Math.max(0, Math.floor(diffMs / 60000));
       }
+      if (latest?.latitude != null && latest?.longitude != null) {
+        coords = {
+          lat: latest.latitude,
+          lng: latest.longitude,
+          accuracy: Math.round(latest.accuracy_meters || 0),
+        };
+      }
+      if (typeof latest?.distance_meters === 'number') {
+        dist = Math.round(latest.distance_meters);
+      }
+    }
 
-      const excs = await fetchMyExceptions(employeeId);
-      setMyExceptions(excs);
+    const excs = await fetchMyExceptions(employeeId);
+    return { shift, isCheckedIn, inTime, outTime, extraMins, otReq, coords, dist, excs };
+  }, []);
+
+  const refreshShiftState = useCallback(async (employeeId: string) => {
+    try {
+      const snap = await loadShiftSnapshot(employeeId);
+      setCurrentShift(snap.shift);
+      setCheckedIn(snap.isCheckedIn);
+      setCheckInTime(snap.inTime);
+      setCheckOutTime(snap.outTime);
+      setExtraAfterShiftMinutes(snap.extraMins);
+      setShiftOtRequest(snap.otReq);
+      if (snap.coords) setUserCoords(snap.coords);
+      if (snap.dist !== null) setDistanceToShop(snap.dist);
+      setMyExceptions(snap.excs);
     } catch (err) {
       console.warn('Failed to load shift state:', err);
     }
-  };
+  }, [loadShiftSnapshot]);
 
   useEffect(() => {
     let active = true;
     void (async () => {
       try {
-        const shift = await fetchAttendanceShift(activeUserId);
+        const snap = await loadShiftSnapshot(activeUserId);
         if (!active) return;
-        setCurrentShift(shift);
-        if (shift) {
-          const events = await fetchAttendanceForShift(shift.id);
-          if (!active) return;
-          const checkInEvt = events.find((e) => e.event === 'check_in');
-          const checkOutEvt = events.find((e) => e.event === 'check_out');
-          const latest = events[events.length - 1];
-          setCheckedIn(Boolean(checkInEvt && !checkOutEvt));
-          setCheckInTime(checkInEvt ? formatPunchTime(checkInEvt.occurred_at) : null);
-          setCheckOutTime(checkOutEvt ? formatPunchTime(checkOutEvt.occurred_at) : null);
-          if (latest?.latitude != null && latest?.longitude != null) {
-            setUserCoords({
-              lat: latest.latitude,
-              lng: latest.longitude,
-              accuracy: Math.round(latest.accuracy_meters || 0),
-            });
-          }
-          if (typeof latest?.distance_meters === 'number') {
-            setDistanceToShop(Math.round(latest.distance_meters));
-          }
-        } else {
-          setCheckedIn(false);
-          setCheckInTime(null);
-          setCheckOutTime(null);
-        }
-
-        const excs = await fetchMyExceptions(activeUserId);
-        if (!active) return;
-        setMyExceptions(excs);
+        setCurrentShift(snap.shift);
+        setCheckedIn(snap.isCheckedIn);
+        setCheckInTime(snap.inTime);
+        setCheckOutTime(snap.outTime);
+        setExtraAfterShiftMinutes(snap.extraMins);
+        setShiftOtRequest(snap.otReq);
+        if (snap.coords) setUserCoords(snap.coords);
+        if (snap.dist !== null) setDistanceToShop(snap.dist);
+        setMyExceptions(snap.excs);
       } catch (err) {
         console.warn('Failed to load shift state:', err);
       }
@@ -2189,7 +2271,7 @@ function CheckinTab({
     return () => {
       active = false;
     };
-  }, [activeUserId]);
+  }, [activeUserId, loadShiftSnapshot]);
 
   const handleFetchGpsAndPunch = (eventType: 'check_in' | 'check_out') => {
     setLocating(true);
@@ -2321,6 +2403,26 @@ function CheckinTab({
     }
   };
 
+  const handleSubmitOvertime = async (extraMinutes: number) => {
+    if (!currentShift || extraMinutes <= 0) return;
+    setSubmittingOt(true);
+    setGpsError(null);
+    try {
+      await submitOvertimeRequest({
+        shiftId: currentShift.id,
+        requestedMinutes: extraMinutes,
+        reason: otReason.trim() || undefined,
+      });
+      setOtReason('');
+      await refreshShiftState(activeUserId);
+      if (onExceptionSubmitted) await onExceptionSubmitted();
+    } catch (err) {
+      setGpsError(err instanceof Error ? err.message : 'Không gửi được yêu cầu tăng ca');
+    } finally {
+      setSubmittingOt(false);
+    }
+  };
+
   const isInside =
     distanceToShop !== null ? distanceToShop <= shopSettings.radius : true;
   const currentShiftLabel = currentShift
@@ -2409,6 +2511,47 @@ function CheckinTab({
                 <p className="mt-1 text-xs text-emerald-700">
                   Giờ chấm gốc được máy chủ xác nhận và giữ nguyên
                 </p>
+              </div>
+            )}
+            {shiftCompleted && extraAfterShiftMinutes > 0 && (
+              <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-left text-amber-950 space-y-3">
+                <p className="text-xs font-semibold leading-relaxed">
+                  {formatExtraAfterShiftWarning(extraAfterShiftMinutes)}
+                </p>
+                {shiftOtRequest ? (
+                  <div className="rounded-xl border border-amber-300/70 bg-white/80 p-3 text-xs">
+                    <p className="font-bold text-amber-900">
+                      {shiftOtRequest.status === 'approved'
+                        ? `Đã duyệt tăng ca: ${shiftOtRequest.approved_minutes ?? shiftOtRequest.requested_minutes} phút`
+                        : shiftOtRequest.status === 'rejected'
+                          ? `Yêu cầu tăng ca (${shiftOtRequest.requested_minutes} phút) không được duyệt`
+                          : `Đã gửi yêu cầu tăng ca ${shiftOtRequest.requested_minutes} phút — Chờ quản lý duyệt (chưa tính vào lương)`}
+                    </p>
+                    {shiftOtRequest.reason && (
+                      <p className="mt-1 text-muted-foreground">Lý do: {shiftOtRequest.reason}</p>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <input
+                      type="text"
+                      value={otReason}
+                      onChange={(e) => setOtReason(e.target.value)}
+                      placeholder="Lý do làm thêm / người yêu cầu ở lại (tuỳ chọn)..."
+                      className="h-9 w-full rounded-xl border border-amber-300 bg-white px-3 text-xs outline-none focus:border-primary"
+                    />
+                    <button
+                      type="button"
+                      disabled={submittingOt}
+                      onClick={() => void handleSubmitOvertime(extraAfterShiftMinutes)}
+                      className="w-full rounded-xl bg-amber-600 px-3 py-2.5 text-xs font-bold text-white hover:bg-amber-700 transition disabled:opacity-60"
+                    >
+                      {submittingOt
+                        ? 'Đang gửi yêu cầu...'
+                        : `Gửi yêu cầu tăng ca (${extraAfterShiftMinutes} phút)`}
+                    </button>
+                  </div>
+                )}
               </div>
             )}
             <button

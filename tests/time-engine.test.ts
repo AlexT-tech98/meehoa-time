@@ -5,6 +5,7 @@ import {
   detectOverlappingShifts,
   distanceMeters,
   evaluateShift,
+  formatExtraAfterShiftWarning,
   isDuplicatePunch,
   type PayrollPeriodSnapshot,
 } from '../lib/time-engine';
@@ -29,7 +30,7 @@ describe('MEEHOA TIME V1 - Comprehensive Time Engine Suite', () => {
       expect(r.confidence).toBe('ready');
     });
 
-    it('2. Đi trễ trong grace period: no late exception raised', () => {
+    it('2. Đi trễ trong grace period (<= 5p) và đủ điều kiện còn lại: vẫn tính đủ ca và không phạt trễ', () => {
       const r = evaluateShift({
         scheduledStart: day + '08:00:00+07:00',
         scheduledEnd: day + '12:00:00+07:00',
@@ -39,7 +40,36 @@ describe('MEEHOA TIME V1 - Comprehensive Time Engine Suite', () => {
       });
       expect(r.lateMinutes).toBe(4);
       expect(r.exceptions).not.toContain('late');
-      expect(r.payableMinutes).toBe(236);
+      expect(r.regularMinutes).toBe(240);
+      expect(r.payableMinutes).toBe(240);
+    });
+
+    it('2b. Đi trễ 4p nhưng về sớm 20p: không đủ điều kiện nên không hưởng đủ ca', () => {
+      const r = evaluateShift({
+        scheduledStart: day + '08:00:00+07:00',
+        scheduledEnd: day + '12:00:00+07:00',
+        checkIn: day + '08:04:00+07:00',
+        checkOut: day + '11:40:00+07:00',
+        graceMinutes: 5,
+      });
+      expect(r.regularMinutes).toBe(216);
+      expect(r.payableMinutes).toBe(216);
+    });
+
+    it('2c. Ca 4 tiếng, ra muộn 20 phút: chỉ ghi 4h công thường + đúng câu cảnh báo 20 phút', () => {
+      const r = evaluateShift({
+        scheduledStart: day + '08:00:00+07:00',
+        scheduledEnd: day + '12:00:00+07:00',
+        checkIn: day + '08:00:00+07:00',
+        checkOut: day + '12:20:00+07:00',
+        graceMinutes: 5,
+      });
+      expect(r.regularMinutes).toBe(240);
+      expect(r.overtimeMinutes).toBe(0);
+      expect(r.extraAfterShiftMinutes).toBe(20);
+      expect(formatExtraAfterShiftWarning(r.extraAfterShiftMinutes)).toBe(
+        'Bạn làm thêm 20 phút so với ca đã xếp. Nếu được yêu cầu ở lại hoặc có tăng ca, hãy gửi yêu cầu tăng ca để quản lý duyệt.',
+      );
     });
 
     it('3. Đi trễ ngoài grace period: flags late exception', () => {

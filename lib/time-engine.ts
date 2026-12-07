@@ -45,6 +45,7 @@ export type ShiftResult = {
   payableMinutes: number;
   regularMinutes: number;
   overtimeMinutes: number;
+  extraAfterShiftMinutes: number;
   lateMinutes: number;
   earlyLeaveMinutes: number;
   exceptions: ExceptionType[];
@@ -56,6 +57,10 @@ export type ShiftResult = {
   checkInWithinGeofence?: boolean;
   checkOutWithinGeofence?: boolean;
 };
+
+export function formatExtraAfterShiftWarning(extraMinutes: number): string {
+  return `Bạn làm thêm ${extraMinutes} phút so với ca đã xếp. Nếu được yêu cầu ở lại hoặc có tăng ca, hãy gửi yêu cầu tăng ca để quản lý duyệt.`;
+}
 
 const minutesFromIso = (iso: string) => new Date(iso).getTime() / 60000;
 const durationMinutes = (from: string, to: string) =>
@@ -188,13 +193,23 @@ export function evaluateShift(input: ShiftInput): ShiftResult {
   const effectiveStart = input.approvedStart ?? input.checkIn ?? null;
   const effectiveEnd = input.approvedEnd ?? input.checkOut ?? null;
 
+  const extraAfterShiftMinutes =
+    input.checkOut && minutesFromIso(input.checkOut) > minutesFromIso(input.scheduledEnd)
+      ? Math.max(0, Math.floor(minutesFromIso(input.checkOut) - minutesFromIso(input.scheduledEnd)))
+      : 0;
+
   let regularMinutes = 0;
   if (effectiveStart && effectiveEnd) {
-    // Payable is capped at scheduled boundaries
-    const clampedStart = Math.max(
-      minutesFromIso(effectiveStart),
-      minutesFromIso(input.scheduledStart),
-    );
+    const fullShiftGraceApplies =
+      !input.approvedStart &&
+      lateMinutes > 0 &&
+      lateMinutes <= grace &&
+      earlyLeaveMinutes === 0 &&
+      Boolean(input.checkOut);
+    // Payable is anchored to scheduled boundaries; <= 5m late still counts full shift if remaining conditions met
+    const clampedStart = fullShiftGraceApplies
+      ? minutesFromIso(input.scheduledStart)
+      : Math.max(minutesFromIso(effectiveStart), minutesFromIso(input.scheduledStart));
     const clampedEnd = Math.min(
       minutesFromIso(effectiveEnd),
       minutesFromIso(input.scheduledEnd),
@@ -222,6 +237,7 @@ export function evaluateShift(input: ShiftInput): ShiftResult {
     payableMinutes,
     regularMinutes: unresolvedMissing ? 0 : regularMinutes,
     overtimeMinutes: unresolvedMissing ? 0 : overtimeMinutes,
+    extraAfterShiftMinutes,
     lateMinutes,
     earlyLeaveMinutes,
     exceptions,

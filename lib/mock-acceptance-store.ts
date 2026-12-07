@@ -466,6 +466,17 @@ export function mockSignIn(loginId: string, pass: string) {
   return { session: mockGetSession(), user: mockGetSession()!.user };
 }
 
+export function mockSignInDemo(employeeCode: string) {
+  const normalized = employeeCode.trim().toUpperCase();
+  const profile = state.profiles.find(
+    (p) => (p.employee_code || '').toUpperCase() === normalized && p.active,
+  );
+  if (!profile) throw new Error('Invalid login credentials');
+  state.currentUserId = profile.id;
+  const session = mockGetSession();
+  return { session, user: session!.user };
+}
+
 export function mockSignOut() {
   state.currentUserId = null;
 }
@@ -774,62 +785,32 @@ export function mockCaptureAttendance(input: {
       upsertException(shift, 'late', lateMins);
     }
     shift.status = 'in_progress';
-    shift.payable_start = new Date(Math.max(curMs, sMs)).toISOString();
+    shift.payable_start =
+      lateMins <= grace
+        ? shift.starts_at
+        : new Date(Math.max(curMs, sMs)).toISOString();
   } else {
     const checkIn = shiftEvents.find((e) => e.event === 'check_in')!;
     const checkInMs = new Date(checkIn.occurred_at).getTime();
+    const lateMins = Math.max(0, Math.floor((checkInMs - sMs) / 60000));
+    const earlyMins = Math.max(0, Math.floor((eMs - curMs) / 60000));
+    const effectiveStartMs = lateMins <= grace && earlyMins === 0 ? sMs : Math.max(checkInMs, sMs);
+    const effectiveEndMs = Math.min(curMs, eMs);
     const regularMins = Math.max(
       0,
-      Math.floor((Math.min(curMs, eMs) - Math.max(checkInMs, sMs)) / 60000) -
+      Math.floor((effectiveEndMs - effectiveStartMs) / 60000) -
         (shift.break_minutes || 0),
     );
-    const earlyMins = Math.max(0, Math.floor((eMs - curMs) / 60000));
     if (earlyMins > grace) {
       upsertException(shift, 'early_leave', earlyMins);
     }
 
-    const otMins = Math.max(0, Math.floor((curMs - eMs) / 60000));
     shift.status = 'completed';
-    shift.payable_start = new Date(Math.max(checkInMs, sMs)).toISOString();
-    shift.payable_end = new Date(Math.min(curMs, eMs)).toISOString();
+    shift.payable_start = new Date(effectiveStartMs).toISOString();
+    shift.payable_end = new Date(effectiveEndMs).toISOString();
     shift.regular_minutes = regularMins;
-
-    if (otMins > grace) {
-      if (state.settings.require_ot_approval) {
-        const openOt = state.overtimeRequests.find(
-          (o) =>
-            o.shift_id === shift.id &&
-            o.employee_id === actor.id &&
-            (o.status === 'open' || o.status === 'submitted'),
-        );
-        if (openOt) {
-          openOt.requested_minutes = otMins;
-        } else {
-          state.overtimeRequests.push({
-            id: uid('ot'),
-            organization_id: shift.organization_id,
-            shift_id: shift.id,
-            employee_id: actor.id,
-            requested_minutes: otMins,
-            approved_minutes: null,
-            reason: 'Tự động ghi nhận từ check-out muộn',
-            status: 'submitted',
-            reviewed_by: null,
-            reviewed_at: null,
-            created_at: occurredAt,
-          });
-        }
-        upsertException(shift, 'unscheduled_overtime', otMins);
-        shift.overtime_minutes = 0;
-        shift.pending_minutes = otMins;
-      } else {
-        shift.overtime_minutes = otMins;
-        shift.pending_minutes = 0;
-      }
-    } else {
-      shift.overtime_minutes = 0;
-      shift.pending_minutes = 0;
-    }
+    shift.overtime_minutes = 0;
+    shift.pending_minutes = 0;
   }
 
   state.auditLogs.push({
@@ -904,6 +885,7 @@ export function mockSaveWeeklyShifts(
     starts_at: string;
     ends_at: string;
     note?: string;
+    is_holiday?: boolean;
   }>,
   rangeStartIso: string,
   rangeEndIso: string,
@@ -949,6 +931,7 @@ export function mockSaveWeeklyShifts(
       ends_at: s.ends_at,
       break_minutes: 0,
       note: s.note || null,
+      is_holiday: s.is_holiday ?? false,
       status: 'scheduled',
       payable_start: null,
       payable_end: null,
@@ -1029,6 +1012,73 @@ export function mockSubmitExplanation(input: {
   };
   state.explanations.push(row);
   exc.status = 'submitted';
+  return row;
+}
+
+export function mockFetchShiftOvertimeRequest(shiftId: string): DbOvertimeRow | null {
+  const actor = currentActor();
+  if (!actor) return null;
+  const rows = state.overtimeRequests
+    .filter(
+      (o) =>
+        o.shift_id === shiftId &&
+        (o.employee_id === actor.id || isManagerRole(actor.role)),
+    )
+    .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+  return rows[0] ?? null;
+}
+
+export function mockSubmitOvertimeRequest(input: {
+  shiftId: string;
+  requestedMinutes: number;
+  reason?: string;
+}): DbOvertimeRow {
+  const actor = requireActor();
+  const shift = state.shifts.find(
+    (s) => s.id === input.shiftId && s.employee_id === actor.id && s.status !== 'cancelled',
+  );
+  if (!shift) throw new Error('SHIFT_NOT_FOUND_OR_ACCESS_DENIED');
+  if (isShiftInLockedPeriod(shift.starts_at)) throw new Error('PAYROLL_PERIOD_LOCKED');
+
+  const events = state.attendanceEvents.filter(
+    (e) => e.shift_id === shift.id && e.employee_id === actor.id,
+  );
+  const checkIn = events.find((e) => e.event === 'check_in');
+  const checkOut = events.filter((e) => e.event === 'check_out').pop();
+  if (!checkIn || !checkOut) throw new Error('SHIFT_NOT_COMPLETED');
+
+  const extraMins = Math.max(
+    0,
+    Math.floor((new Date(checkOut.occurred_at).getTime() - new Date(shift.ends_at).getTime()) / 60000),
+  );
+  if (extraMins <= 0) throw new Error('NO_EXTRA_OVERTIME_DETECTED');
+  if (!input.requestedMinutes || input.requestedMinutes <= 0 || input.requestedMinutes > extraMins) {
+    throw new Error('OT_EXCEEDS_ACTUAL_EXTRA_MINUTES');
+  }
+
+  const existing = state.overtimeRequests.find(
+    (o) =>
+      o.shift_id === shift.id &&
+      o.employee_id === actor.id &&
+      (o.status === 'open' || o.status === 'submitted' || o.status === 'approved'),
+  );
+  if (existing) throw new Error('OT_REQUEST_ALREADY_EXISTS');
+
+  const row: DbOvertimeRow = {
+    id: uid('ot'),
+    organization_id: shift.organization_id,
+    shift_id: shift.id,
+    employee_id: actor.id,
+    requested_minutes: input.requestedMinutes,
+    approved_minutes: null,
+    reason: input.reason?.trim() || 'Yêu cầu tăng ca sau ca',
+    status: 'submitted',
+    reviewed_by: null,
+    reviewed_at: null,
+    created_at: nowIso(),
+  };
+  state.overtimeRequests.push(row);
+  shift.pending_minutes = input.requestedMinutes;
   return row;
 }
 
@@ -1295,6 +1345,10 @@ export function mockRefreshPayrollPeriod(periodId?: string | null): DbPayrollPer
 
     const regularMins = empShifts.reduce((sum, s) => sum + (s.regular_minutes || 0), 0);
     const overtimeMins = empShifts.reduce((sum, s) => sum + (s.overtime_minutes || 0), 0);
+    const holidayMins = empShifts.reduce(
+      (sum, s) => sum + (s.is_holiday ? s.regular_minutes || 0 : 0),
+      0,
+    );
     const pendingMins = empShifts.reduce((sum, s) => {
       const openMissing = state.attendanceExceptions.some(
         (ex) =>
@@ -1360,9 +1414,11 @@ export function mockRefreshPayrollPeriod(periodId?: string | null): DbPayrollPer
       employee_id: p.id,
       regular_minutes: regularMins,
       overtime_minutes: overtimeMins,
+      holiday_minutes: holidayMins,
       pending_minutes: pendingMins,
       base_amount: baseAmount,
       overtime_amount: overtimeAmount,
+      holiday_amount: 0,
       adjustment_amount: adjustmentAmount,
       pending_amount: pendingAmount,
       gross_amount: baseAmount + adjustmentAmount,
@@ -1432,6 +1488,7 @@ export function mockLockPayroll(periodId: string): DbPayrollPeriod {
 export interface MockAcceptanceAdapter {
   getSession: typeof mockGetSession;
   signIn: (loginId: string, pass: string) => ReturnType<typeof mockSignIn>;
+  signInDemo: (employeeCode: string) => ReturnType<typeof mockSignInDemo>;
   signOut: () => void;
   fetchProfile: typeof mockFetchProfile;
   fetchStaffProfiles: typeof mockFetchStaffProfiles;
@@ -1457,6 +1514,8 @@ export interface MockAcceptanceAdapter {
   ) => { preservedCount: number };
   fetchMyExceptions: typeof mockFetchMyExceptions;
   submitExplanation: (input: Parameters<typeof mockSubmitExplanation>[0]) => DbExplanationRow;
+  fetchShiftOvertimeRequest: (shiftId: string) => DbOvertimeRow | null;
+  submitOvertimeRequest: (input: { shiftId: string; requestedMinutes: number; reason?: string }) => DbOvertimeRow;
   fetchPendingApprovals: typeof mockFetchPendingApprovals;
   reviewApproval: (item: ApprovalItemData, approved: boolean) => void;
   refreshPayrollPeriod: (periodId?: string | null) => DbPayrollPeriod;
@@ -1470,6 +1529,11 @@ export function createMockAdapter(): MockAcceptanceAdapter {
     getSession: () => mockGetSession(),
     signIn: (loginId, pass) => {
       const res = mockSignIn(loginId, pass);
+      persistMockState();
+      return res;
+    },
+    signInDemo: (employeeCode) => {
+      const res = mockSignInDemo(employeeCode);
       persistMockState();
       return res;
     },
@@ -1529,6 +1593,12 @@ export function createMockAdapter(): MockAcceptanceAdapter {
     fetchMyExceptions: (employeeId) => mockFetchMyExceptions(employeeId),
     submitExplanation: (input) => {
       const res = mockSubmitExplanation(input);
+      persistMockState();
+      return res;
+    },
+    fetchShiftOvertimeRequest: (shiftId) => mockFetchShiftOvertimeRequest(shiftId),
+    submitOvertimeRequest: (input) => {
+      const res = mockSubmitOvertimeRequest(input);
       persistMockState();
       return res;
     },
