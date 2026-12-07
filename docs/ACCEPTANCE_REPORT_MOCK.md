@@ -1,53 +1,56 @@
-# Báo cáo Kiểm thử & Nghiệm thu Dữ liệu giả (MEEHOA TIME)
+# MEEHOA TIME — Báo cáo Kiểm chứng Kỹ thuật & Nghiệm thu (Local + PostgreSQL)
 
-- **Nhánh sửa lỗi**: `fix/meehoa-time-recovery` (tách từ `origin/fix/production-readiness-v2`)
-- **Kết luận nghiệm thu tổng thể**: **CHƯA ĐẠT / CHỜ DUYỆT**
-  - Dữ liệu giả & giao diện cục bộ (`http://127.0.0.1:4173/`): **ĐẠT** theo phạm vi mô phỏng.
-  - Nghiệm thu thực tế trên **iPhone thật**, **Supabase thật trong nhóm riêng**, và **1 kỳ đối chiếu song song tại tiệm**: **CHƯA THỰC HIỆN** (chờ duyệt tách nhóm & sửa HTTPS).
+> **Kết luận trạng thái:** **CHƯA ĐẠT / CÒN CHẶN** để báo *"sẵn sàng deploy"* vì chưa dựng và kiểm chứng được kho Supabase đích sạch trong nhóm `MEEHOA TIME` (`supabase_mcp` OAuth chưa có quyền vào org `MEEHOA TIME`, và suất Free `2/2` hiện bị dự án cũ `lhgjyujbodxsdnbttkln` chiếm dụng). Chưa thử nghiệm trên iPhone thật với GPS ngoài thực địa hay chạy song song tại tiệm.
 
 ---
 
-## 1. Tổng hợp kiểm tra tự động sau chỉnh sửa
+## 1. Bảng phân tách phạm vi kiểm chứng
 
-| Hạng mục | Lệnh kiểm tra | Kết quả |
-| :--- | :--- | :--- |
-| Unit + Acceptance Tests | `npm test` | **37/37 PASS** (`tests/time-engine.test.ts`: 23, `tests/data-service.test.ts`: 6, `tests/acceptance-scenarios.test.ts`: 8) |
-| Lint | `npm run lint` (`oxlint app lib tests`) | **0 errors, 0 warnings** (11 files) |
-| TypeScript | `npx tsc --noEmit` | **0 errors** |
-| Static Build & Bundle Hygiene | `npm run build:static` | **PASS** — `dist_static/assets/index-*.js` không chứa mã mock test (`NO_MOCK_STORE_IN_PROD_BUNDLE`) |
-
----
-
-## 2. Kết quả từng kịch bản nghiệm thu dữ liệu giả (`tests/acceptance-scenarios.test.ts`)
-
-Cấu hình dữ liệu giả: 1 quản lý (`QL01`), 2 nhân viên (`NV01` Nguyễn Thị Linh — `25.000đ/h`; `NV02` Trần Gia Huy — `7.800.000đ/tháng`, chuẩn `26 ngày × 8h = 208h`), vị trí shop `(10.7932193, 106.7037517)`, bán kính `120m`, độ chính xác GPS tối đa `150m`, ân hạn `5 phút`.
-
-| Kịch bản | Mô tả bước thử | Kết quả thực tế & Bằng chứng | Trạng thái |
-| :--- | :--- | :--- | :--- |
-| **TC01** | Ca qua nửa đêm `22:00 → 02:00` (`NV01`): check-in `22:00`, đóng/mở lại app lúc `01:30` ngày hôm sau, check-out `02:00` | Lúc `01:30`, `fetchAttendanceShift` trả đúng ca `in_progress`, `fetchAttendanceForShift` phục hồi trạng thái đã check-in; sau check-out ghi `regular_minutes = 240` (4h), `overtime_minutes = 0`, `pending_minutes = 0` | **PASS** |
-| **TC02** | Quên check-out (`NV01` ca `08:00–12:00`): `refreshPayrollPeriod` giữ công, `NV01` gửi giải trình, `QL01` duyệt | Trước duyệt: `pending_minutes = 240`, `confidence = 'pending'`, khóa lương bị chặn (`PAYROLL_HAS_PENDING_ITEMS`). Sau duyệt giải trình: `regular_minutes = 240`, `gross_amount = 100.000đ`, mảng `attendance_events` gốc (`08:00`) giữ nguyên bất biến | **PASS** |
-| **TC03** | Tăng ca (OT): `NV01` check-out trễ +120p (ca 1) và +60p (ca 2); `QL01` duyệt 90p ca 1, từ chối ca 2 | Trước duyệt: OT nằm ở `pending_minutes = 180` (`gross_amount = 200.000đ`). Sau duyệt 90p + từ chối 60p: `overtime_minutes = 90`, `overtime_amount = 56.250đ` (`1.5h × 25.000 × 1.5`), `gross_amount = 256.250đ`, `pending_minutes = 0` | **PASS** |
-| **TC04** | GPS ngoài vùng (~450m > `120m`) và GPS kém chính xác (`±200m > 150m`) | Bị từ chối ngay với `OUTSIDE_GEOFENCE` và `GPS_ACCURACY_TOO_LOW`; `0` bản ghi `attendance_events` được tạo | **PASS** |
-| **TC05** | Mất mạng trước và sau khi máy chủ ghi nhận, bấm lại sau >30s | Rớt trước khi tới server -> báo `NETWORK_ERROR`, `0` bản ghi. Rớt khi nhận phản hồi -> client giữ nguyên `idempotency_key` gửi lại -> server trả về đúng bản ghi gốc, tổng số punch của ca = **2** (1 vào, 1 ra, không trùng) | **PASS** |
-| **TC06** | Đối chiếu bảng tính tay lương giờ & lương tháng | `NV01` (16h thường + 2h OT duyệt + 1h OT chờ): tính tay `16×25.000 + 2×25.000×1.5 = 475.000đ` (chờ `25.000đ`), hệ thống khớp `475.000đ` (`overtime_amount = 75.000đ`, `pending_amount = 25.000đ`). `NV02` (104h = 50% chuẩn 208h + 2h OT duyệt, đơn giá `37.500đ/h`): tính tay `3.900.000 + 2×37.500×1.5 = 4.012.500đ`, hệ thống khớp `4.012.500đ` | **PASS** |
-| **TC07** | Quyền riêng tư nhân viên | Đăng nhập `NV01`: `fetchStaffProfiles`, `fetchPayrollLines`, `fetchShiftsForRange` chỉ trả đúng bản ghi của `NV01`; gọi RPC quản lý bị từ chối `PERMISSION_DENIED_NOT_MANAGER` | **PASS** |
-| **TC08** | Khóa kỳ lương, tăng lương sau khóa & mở lại | Khóa kỳ chốt `is_locked = true`, `snapshot_rate = 25.000`, `gross_amount = 200.000đ`. Đổi lương `NV01` thành `35.000đ/h` và gọi `refreshPayrollPeriod` -> kỳ đã khóa vẫn giữ nguyên `25.000đ/h` và `200.000đ`; chấm công vào ca thuộc kỳ đã khóa bị chặn (`PAYROLL_PERIOD_LOCKED`) | **PASS** |
+| Hạng mục | Thực hiện trên | Kết quả | Phần CHƯA kiểm chứng được |
+|---|---|---|---|
+| **SQL Schema, RLS, Triggers & RPCs** | **PostgreSQL 17 thật** qua PGlite (`verify-sql.mjs`, không dùng mock DB) trên cả 2 luồng: **DB A** (`00_FULL_SETUP_MEEHOA_V1.sql` + `202612070001`) và **DB B** (toàn bộ 7 file `supabase/migrations/*.sql`) | **Đạt 10/10 nhóm kiểm tra** cho cả DB A & DB B (`exit code 0`) | Chưa chạy trên project Supabase Hosted thật trong org `MEEHOA TIME`; chưa test Edge Function `employee-login` / `admin-staff` runtime với Supabase Auth thật |
+| **Logic thời gian, luồng dữ liệu & kịch bản chấp nhận** | **Vitest** (`npm test`: `time-engine.test.ts`, `data-service.test.ts`, `acceptance-scenarios.test.ts`) dùng mock adapter | **37/37 PASS** | Mock store chạy in-memory trong Node, không thay thế Supabase Auth/Realtime thật |
+| **Lint, TypeScript & Build tĩnh sạch mock** | `oxlint`, `tsc --noEmit`, `vite build:static` (`VITE_SUPABASE_URL` / `ANON_KEY` giả lập env CI) | **0 lỗi / 0 cảnh báo**; `dist_static/assets/` sạch 100% không chứa `mock-acceptance-store` hay dữ liệu giả | Chưa test build với URL/Key kho sạch thật |
+| **Giao diện Desktop & Mobile trình duyệt** | Chrome/WebView tại `http://127.0.0.1:4173/` (`390×844` & `1280×800`, chế độ `VITE_MOCK_ACCEPTANCE=1`) | **Đạt các kiểm tra UI/layout/payroll/CSV**, 0 console/page error | Nút `Bấm Check-in bằng GPS` gặp timeout GPS do WebView không hỗ trợ `setGeolocation` → luồng bấm Check-in/Check-out thực tế & persistence sau reload trên trình duyệt **chưa bấm thông hoàn toàn**, cần test trên iPhone Safari HTTPS thật |
 
 ---
 
-## 3. Kiểm thử giao diện tương tác trên trình duyệt cục bộ (`http://127.0.0.1:4173/`)
+## 2. Kết quả kiểm chứng trên PostgreSQL 17 thật (PGlite — DB A & DB B)
 
-Chạy với `VITE_MOCK_ACCEPTANCE=1`, **0 lỗi console / page error** sau khi vá lỗi `process is not defined` tại `lib/supabase.ts`:
+Kiểm chứng với vai trò `anon` và `authenticated` (`SET LOCAL ROLE`, thiết lập `request.jwt.claim.sub` theo `auth.uid()` cho `QL01`, `NV01`, `NV02`), tái tạo quyền mặc định của Supabase trên schema `public` trước khi chạy SQL:
 
-- **Khung nhìn iPhone (`390×844`, tài khoản `NV01`)**:
-  - Màn hình đăng nhập hiển thị đúng mã NV; banner trạng thái `Thử nghiệm dữ liệu giả (Mock)`.
-  - Tab Chấm công hiển thị đúng ca qua đêm `22:00 — 02:00 (+1 ngày)` (không còn `10:00 — 18:00`).
-  - Nút Check-in khi trình duyệt headless không có GPS trả thông báo lỗi rõ ràng (`Hết thời gian chờ lấy GPS...`), không báo thành công giả.
-  - Mục `Ngoại lệ & Giải trình của tôi` hiển thị `Quên Check-out`, gửi giải trình thành công (`Đã gửi giải trình`), giữ nguyên punch gốc.
-  - Tab `Bảng lương` của `NV01` chỉ hiển thị `Nguyễn Thị Linh` (`25.000đ/h`), ẩn hoàn toàn `NV02` và `QL01`.
-- **Khung nhìn Quản lý (`1280×800`, tài khoản `QL01`)**:
-  - Tab `Duyệt đơn` hiển thị đơn giải trình của `NV01`, bấm `Duyệt & Cộng Payable` thành công.
-  - Tab `Bảng lương` hiển thị đủ 3 nhân sự với mức lương riêng (`25.000đ/h`, `7.800.000đ`, `15.000.000đ`), tách rõ `Giờ thường: 4h (100.000đ)` và `OT đã duyệt: 0h (0đ)`.
-  - Bấm `Khóa & Chốt bảng lương kỳ hiện tại` -> trạng thái chuyển `Đã khóa (Locked)` + thẻ `Đã khóa snapshot`; tải lại trang (`reload`) và mở lại `Bảng lương` -> trạng thái khóa vẫn giữ nguyên.
-- **Lưu ý đã vá ngay sau lượt test trình duyệt**: đã bổ sung thẻ `Chờ duyệt` luôn hiển thị rõ trên từng dòng lương và chỉnh toast thông báo tự xuống dòng trên màn hình 390px.
-- **Ảnh chụp minh chứng cục bộ**: `/Users/heymac/.gemini/antigravity/brain/70ae8acf-bfa9-403d-a94e-5a924ba59c2f/browser_evidence/bbd69848-bfff-46fe-b153-c8140998b275/final_step_44.png`
+1. **Hàm & quá tải (`pg_proc` & ACL):** Xác nhận chỉ còn duy nhất 1 hàm `public.capture_attendance` (chữ ký 9 tham số; hàm 6 tham số cũ từ `202609160002_functions.sql` đã bị `DROP`). Hàm `public.bootstrap_organization` tồn tại trên cả **DB A** và **DB B**, bị từ chối khi gọi từ `anon` hoặc `authenticated` (`permission denied`), chỉ chạy thành công dưới quyền quản trị/`service_role`.
+2. **Sửa lỗi chuỗi `migrations/` sạch (`DB_B_MIGRATIONS_CHAIN`):** Lần chạy đầu phát hiện `202610020001_production_readiness.sql:626` gọi trần `revoke execute on function public.bootstrap_organization(...)` khiến chuỗi migration trên kho trống thất bại trước khi tới `202612070001`. Đã bọc trong khối `do $$ ... exception when undefined_function then null; end $$;`, sau đó **DB B** chạy thông suốt 7/7 file và vượt 10/10 nhóm kiểm tra.
+3. **Chặn chèn trực tiếp `attendance_events`:** Tài khoản `NV01` (`authenticated`) gọi `INSERT INTO public.attendance_events` bị từ chối (`permission denied`), bắt buộc phải đi qua RPC `capture_attendance`.
+4. **Geofence, độ chính xác GPS & thứ tự chấm công:**
+   - Từ chối check-out trước khi check-in (`CHECK_IN_REQUIRED`).
+   - Từ chối tọa độ ngoài bán kính 120m (`OUTSIDE_GEOFENCE`).
+   - Từ chối độ chính xác GPS kém 250m > 150m (`GPS_ACCURACY_TOO_LOW`).
+   - Lưu `within_geofence = true` tính toán phía server khi hợp lệ.
+5. **Chống trùng lượt (`p_idempotency_key`):** Gọi lại `capture_attendance` cùng `p_idempotency_key` cho cả `check_in` và `check_out` trả về đúng UUID bản ghi cũ, `count(*) attendance_events` không tăng.
+6. **Ca qua nửa đêm & ranh giới múi giờ `Asia/Ho_Chi_Minh` (`+07:00`):** Kiểm chứng thành công ca `22:00 — 02:00 (+1 ngày)` chấm công qua nửa đêm (`capture_attendance` check-in & check-out, `CANNOT_APPROVE_LATE_WITHOUT_CHECK_OUT` trước khi check-out), và ca đầu tháng `YYYY-MM-01 00:30+07` (= ngày cuối tháng trước `17:30Z` UTC) được `refresh_payroll_period` gom đúng vào kỳ tháng hiện tại.
+7. **Duyệt/Từ chối tăng ca (`review_overtime`):**
+   - Nhân viên tự duyệt bị chặn (`PERMISSION_DENIED_NOT_MANAGER`).
+   - Duyệt `60` phút trên ca 4h có OT chờ 90p → `overtime_minutes = 60`, `pending_minutes = 0`.
+   - Từ chối `45` phút OT → `overtime_minutes = 0`, `pending_minutes = 0`.
+8. **Quên chấm công, giải trình & bảo toàn giờ chấm gốc:**
+   - Ca đã qua chỉ có `check_in` (`08:02+07`) bị `refresh_payroll_period` gắn cờ `missing_check_out`, giữ `240` phút vào `pending_minutes`, đặt `confidence = 'pending'` và chặn khóa kỳ (`PAYROLL_HAS_PENDING_ITEMS`).
+   - Sau khi `NV01` gửi `explanations` và `QL01` duyệt `review_explanation('approved', 08:02+07, 12:00+07)`, ca được tính `238` phút thường, đồng thời timestamp gốc trong `attendance_events` **vẫn giữ nguyên `08:02+07` (không bị sửa hoặc chèn lượt check-out giả)**.
+9. **Bất biến ca đã chấm & Cô lập RLS:**
+   - Sửa giờ hoặc xóa ca đã có `attendance_events` bị chặn (`PUNCHED_SHIFT_IMMUTABLE` / `PUNCHED_SHIFT_SCHEDULE_IMMUTABLE`); xóa ca chưa chấm thành công.
+   - `NV01` truy vấn `profiles`, `payroll_lines`, `wage_histories` chỉ thấy bản ghi của chính mình; `audit_logs` trả `0` dòng; `NV02` truy vấn `payroll_lines` của `NV01` trả `0` dòng.
+10. **Đối chiếu số tiền VNĐ & Khóa kỳ (`lock_payroll_period`):**
+    - `NV01` (`25.000đ/h`, `718` phút thường + `60` phút OT đã duyệt × 1.5): `regular_amount = 299.167đ`, `overtime_amount = 37.500đ`, `base_amount = 336.667đ` — khớp chính xác công thức tính tay.
+    - `NV02` (`7.800.000đ/tháng`, ca ranh giới UTC+7 `240` phút thường): `base_amount = round((240 / 12480) × 7.800.000) = 150.000đ` — khớp chính xác.
+    - Sau `lock_payroll_period`: kỳ chuyển `'locked'`, dòng lương ghi `is_locked = true` và `snapshot_rate = 25000` (`ot_multiplier = 1.5`), gọi lại `refresh_payroll_period` không thay đổi dữ liệu, đồng thời chặn toàn bộ `capture_attendance` (`PAYROLL_PERIOD_LOCKED`), `UPDATE public.payroll_lines` (`PAYROLL_LINE_LOCKED`), `INSERT public.payroll_adjustments` (`PAYROLL_LINE_LOCKED`), `UPDATE public.payroll_periods`, `review_overtime` và `INSERT public.shifts`.
+
+---
+
+## 3. Kết quả kiểm thử ứng dụng & giao diện trình duyệt
+
+- **Unit & Mock Acceptance Tests (`npm test`):** **37/37 PASS** (`tests/time-engine.test.ts` 23/23, `tests/data-service.test.ts` 6/6, `tests/acceptance-scenarios.test.ts` 8/8 — bao gồm ca qua nửa đêm `22:00–02:00`, mất mạng retry không trùng với `idempotency_key`, GPS ngoài vùng/thiếu chính xác, giải trình giữ giờ gốc, OT duyệt/từ chối, tách tiền thường/OT/chờ duyệt và khóa kỳ).
+- **ESLint (`npm run lint`) & TypeScript (`npx tsc --noEmit`):** **0 lỗi, 0 cảnh báo** (bao gồm đã sửa type trong `supabase/functions/employee-login/index.ts` và `admin-staff/index.ts`).
+- **Build tĩnh (`build:static`):** Xuất `dist_static/` thành công (`NO_MOCK_STORE_IN_PROD_BUNDLE` — đã kiểm tra không rò rỉ dữ liệu mock; thư mục build tạm được dọn trước commit).
+- **Trình duyệt (`http://127.0.0.1:4173/`, `VITE_MOCK_ACCEPTANCE=1`, 0 console/page error):**
+  - **Mobile (`390×844`):** Modal đổi tài khoản hiển thị sạch (`NV01 · Lương giờ`, `NV02 · Lương tháng`, `QL01 · Lương tháng` — không còn dấu `` ` `` thừa); ca qua nửa đêm `22:00 — 02:00 (+1 ngày)` hiển thị đúng; không tràn ngang (`375px` bên trong khung `390px`); toast thông báo xuống dòng gọn trong chiều rộng mobile; riêng thao tác bấm `Bấm Check-in bằng GPS` dừng ở thông báo lỗi timeout GPS do WebView test không hỗ trợ giả lập `navigator.geolocation`.
+  - **Desktop (`1280×800`):** Tab `Bảng lương` hiển thị rõ từng người với 3 nhóm tách biệt (`Giờ thường`, `OT đã duyệt`, huy hiệu `Chờ duyệt:` luôn hiển thị) và trạng thái `Đã khóa snapshot`; Tab `Cài đặt` → `Import tài khoản CSV` với dòng thiếu mức lương (`NV99,Test Thieu Luong,employee,hourly`) bị **từ chối** kèm toast `"Lỗi import tài khoản: Dòng 1 (NV99): thiếu hoặc sai mức lương (> 0)."` và không thêm `NV99` (đã gỡ fallback mặc định `25000`).

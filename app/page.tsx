@@ -1159,7 +1159,7 @@ export default function Home() {
                           {user.name}
                         </p>
                         <p className="text-[11px] text-muted-foreground">
-                          {user.employeeCode} · `${user.payrollType === 'hourly' ? 'Lương giờ' : 'Lương tháng'}`
+                          {user.employeeCode} · {user.payrollType === 'hourly' ? 'Lương giờ' : 'Lương tháng'}
                         </p>
                       </div>
                     </div>
@@ -2093,6 +2093,7 @@ function CheckinTab({
   const [gpsError, setGpsError] = useState<string | null>(null);
   const [checkedIn, setCheckedIn] = useState(false);
   const [checkInTime, setCheckInTime] = useState<string | null>(null);
+  const [checkOutTime, setCheckOutTime] = useState<string | null>(null);
   const [currentShift, setCurrentShift] = useState<Awaited<ReturnType<typeof fetchAttendanceShift>>>(null);
   const [myExceptions, setMyExceptions] = useState<EmployeeExceptionItem[]>([]);
   const [explainingId, setExplainingId] = useState<string | null>(null);
@@ -2105,6 +2106,11 @@ function CheckinTab({
   );
   const maxAccuracy = shopSettings.maxGpsAccuracy ?? 150;
   const activeUserId = activeUser.id;
+  const formatPunchTime = (iso: string) =>
+    new Date(iso).toLocaleTimeString('vi-VN', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
 
   const refreshShiftState = async (employeeId: string) => {
     try {
@@ -2115,18 +2121,9 @@ function CheckinTab({
         const checkInEvt = events.find((e) => e.event === 'check_in');
         const checkOutEvt = events.find((e) => e.event === 'check_out');
         const latest = events[events.length - 1];
-        if (checkInEvt && !checkOutEvt) {
-          setCheckedIn(true);
-          setCheckInTime(
-            new Date(checkInEvt.occurred_at).toLocaleTimeString('vi-VN', {
-              hour: '2-digit',
-              minute: '2-digit',
-            }),
-          );
-        } else {
-          setCheckedIn(false);
-          setCheckInTime(null);
-        }
+        setCheckedIn(Boolean(checkInEvt && !checkOutEvt));
+        setCheckInTime(checkInEvt ? formatPunchTime(checkInEvt.occurred_at) : null);
+        setCheckOutTime(checkOutEvt ? formatPunchTime(checkOutEvt.occurred_at) : null);
         if (latest?.latitude != null && latest?.longitude != null) {
           setUserCoords({
             lat: latest.latitude,
@@ -2140,6 +2137,7 @@ function CheckinTab({
       } else {
         setCheckedIn(false);
         setCheckInTime(null);
+        setCheckOutTime(null);
       }
 
       const excs = await fetchMyExceptions(employeeId);
@@ -2162,18 +2160,9 @@ function CheckinTab({
           const checkInEvt = events.find((e) => e.event === 'check_in');
           const checkOutEvt = events.find((e) => e.event === 'check_out');
           const latest = events[events.length - 1];
-          if (checkInEvt && !checkOutEvt) {
-            setCheckedIn(true);
-            setCheckInTime(
-              new Date(checkInEvt.occurred_at).toLocaleTimeString('vi-VN', {
-                hour: '2-digit',
-                minute: '2-digit',
-              }),
-            );
-          } else {
-            setCheckedIn(false);
-            setCheckInTime(null);
-          }
+          setCheckedIn(Boolean(checkInEvt && !checkOutEvt));
+          setCheckInTime(checkInEvt ? formatPunchTime(checkInEvt.occurred_at) : null);
+          setCheckOutTime(checkOutEvt ? formatPunchTime(checkOutEvt.occurred_at) : null);
           if (latest?.latitude != null && latest?.longitude != null) {
             setUserCoords({
               lat: latest.latitude,
@@ -2187,6 +2176,7 @@ function CheckinTab({
         } else {
           setCheckedIn(false);
           setCheckInTime(null);
+          setCheckOutTime(null);
         }
 
         const excs = await fetchMyExceptions(activeUserId);
@@ -2249,16 +2239,15 @@ function CheckinTab({
             accuracy: acc,
           });
 
-          const savedTime = new Date(saved.occurred_at).toLocaleTimeString('vi-VN', {
-            hour: '2-digit',
-            minute: '2-digit',
-          });
+          const savedTime = formatPunchTime(saved.occurred_at);
           if (eventType === 'check_in') {
             setCheckedIn(true);
             setCheckInTime(savedTime);
+            setCheckOutTime(null);
             setCurrentShift({ ...currentShift, status: 'in_progress' });
           } else {
             setCheckedIn(false);
+            setCheckOutTime(savedTime);
             setCurrentShift({ ...currentShift, status: 'completed' });
           }
           setGpsError(null);
@@ -2410,20 +2399,33 @@ function CheckinTab({
             </button>
           </div>
         ) : (
-          <button
-            type="button"
-            onClick={() => handleFetchGpsAndPunch('check_in')}
-            disabled={locating || !currentShift || shiftCompleted}
-            className="w-full rounded-2xl bg-primary px-5 py-5 text-base font-bold text-primary-foreground shadow-lg shadow-emerald-950/15 hover:opacity-95 transition disabled:opacity-60"
-          >
-            {shiftCompleted
-              ? 'Ca hiện tại đã hoàn tất'
-              : locating
-                ? 'Đang xác minh GPS & chờ máy chủ...'
-                : currentShift
-                  ? 'Bấm Check-in bằng GPS'
-                  : 'Chưa có ca để check-in'}
-          </button>
+          <div className="space-y-3">
+            {shiftCompleted && (
+              <div className="rounded-2xl bg-emerald-50 border border-emerald-200 p-4 text-emerald-800">
+                <CheckCircle2 className="mx-auto size-6 text-emerald-600" />
+                <p className="mt-2 font-bold text-sm">
+                  Đã hoàn tất ca · Vào {checkInTime || '--:--'} — Ra {checkOutTime || '--:--'}
+                </p>
+                <p className="mt-1 text-xs text-emerald-700">
+                  Giờ chấm gốc được máy chủ xác nhận và giữ nguyên
+                </p>
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => handleFetchGpsAndPunch('check_in')}
+              disabled={locating || !currentShift || shiftCompleted}
+              className="w-full rounded-2xl bg-primary px-5 py-5 text-base font-bold text-primary-foreground shadow-lg shadow-emerald-950/15 hover:opacity-95 transition disabled:opacity-60"
+            >
+              {shiftCompleted
+                ? 'Ca hiện tại đã hoàn tất'
+                : locating
+                  ? 'Đang xác minh GPS & chờ máy chủ...'
+                  : currentShift
+                    ? 'Bấm Check-in bằng GPS'
+                    : 'Chưa có ca để check-in'}
+            </button>
+          </div>
         )}
 
         <p className="mt-5 flex items-center justify-center gap-1.5 text-[11px] text-muted-foreground">
@@ -2592,12 +2594,22 @@ function SettingsTab({
 
     setBulkStaffLoading(true);
     try {
-      const payload = rows.map((line) => {
-        const [code, name, roleRaw = 'employee', typeRaw = 'hourly', rateRaw = '25000'] = line
+      const payload = rows.map((line, idx) => {
+        const [code = '', name = '', roleRaw = 'employee', typeRaw = 'hourly', rateRaw = ''] = line
           .split(',')
           .map((item) => item.trim());
-        const payrollType: PayrollType = typeRaw.toLowerCase() === 'monthly' ? 'monthly' : 'hourly';
+        if (!code || !name) {
+          throw new Error(`Dòng ${idx + 1}: thiếu mã nhân viên hoặc họ tên.`);
+        }
+        const normalizedType = (typeRaw || 'hourly').toLowerCase();
+        if (normalizedType !== 'hourly' && normalizedType !== 'monthly') {
+          throw new Error(`Dòng ${idx + 1} (${code}): loại lương phải là hourly hoặc monthly.`);
+        }
+        const payrollType: PayrollType = normalizedType;
         const rate = Number(rateRaw.replace(/[^0-9]/g, '')) || 0;
+        if (!rateRaw || rate <= 0) {
+          throw new Error(`Dòng ${idx + 1} (${code}): thiếu hoặc sai mức lương (> 0).`);
+        }
         return {
           employeeCode: code,
           fullName: name,

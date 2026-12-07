@@ -30,7 +30,7 @@ function reply(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: jsonHeaders })
 }
 
-Deno.serve(async (req) => {
+Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders })
   if (req.method !== 'POST') return reply({ error: 'INVALID_CREDENTIALS' }, 405)
 

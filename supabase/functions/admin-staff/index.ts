@@ -184,7 +184,7 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
-    const body = await req.json();
+    const body = (await req.json()) as Record<string, unknown>;
 
     if (body.action === 'create') {
       return json(await createOne(body.staff as StaffInput));
@@ -209,7 +209,7 @@ Deno.serve(async (req: Request) => {
     }
 
     if (body.action === 'reset_password') {
-      const employeeCode = normalizeEmployeeCode(body.employeeCode || '');
+      const employeeCode = normalizeEmployeeCode(String(body.employeeCode ?? ''));
       const { data: profile, error: profileError } = await admin
         .from('profiles')
         .select('id, employee_code, role')

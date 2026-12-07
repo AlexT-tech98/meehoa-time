@@ -500,6 +500,11 @@ for each row execute function private.prevent_locked_adjustment_change();
 -- 5. Server-authoritative attendance capture (FOR UPDATE, idempotent, geofence)
 -- -----------------------------------------------------------------------------
 
+-- Remove legacy 6-arg overload from 202609160002_functions.sql so clients cannot bypass geofence/lock guards
+drop function if exists public.capture_attendance(
+  uuid, public.event_type, double precision, double precision, double precision, text
+);
+
 create or replace function public.capture_attendance(
   p_shift_id uuid,
   p_event public.event_type,
@@ -1538,13 +1543,68 @@ $$;
 revoke execute on function public.save_staff_compensation(uuid, public.payroll_type, numeric, numeric, date, text) from public, anon;
 grant execute on function public.save_staff_compensation(uuid, public.payroll_type, numeric, numeric, date, text) to authenticated;
 
+-- Clean-DB bootstrap RPC (service_role only; safe across both setup script and migrations chain)
+create or replace function public.bootstrap_organization(
+  p_owner_user_id uuid,
+  p_org_name text default 'MEEHOA TIME',
+  p_store_name text default 'Meehoasg - Tiệm Hoa Tươi Bình Thạnh',
+  p_lat double precision default 10.7932193,
+  p_lng double precision default 106.7037517,
+  p_radius integer default 120
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_org public.organizations%rowtype;
+  v_loc public.locations%rowtype;
+  v_prof public.profiles%rowtype;
+begin
+  insert into public.organizations (name, timezone, currency)
+  values (p_org_name, 'Asia/Ho_Chi_Minh', 'VND')
+  returning * into v_org;
+
+  insert into public.locations (organization_id, name, latitude, longitude, radius_meters)
+  values (v_org.id, p_store_name, p_lat, p_lng, p_radius)
+  returning * into v_loc;
+
+  insert into public.settings (
+    organization_id, grace_minutes, require_geofence, require_ot_approval,
+    hold_incomplete_attendance, standard_monthly_days, standard_daily_hours,
+    rounding_minutes, max_gps_accuracy_meters
+  )
+  values (v_org.id, 5, true, true, true, 26, 8, 0, 150)
+  on conflict (organization_id) do nothing;
+
+  insert into public.profiles (
+    id, organization_id, employee_code, full_name, role, active,
+    payroll_type, hourly_rate, monthly_salary, location_id
+  )
+  values (
+    p_owner_user_id, v_org.id, 'QL01', 'Chủ cửa hàng MEEHOA', 'owner', true,
+    'monthly', 0, 15000000, v_loc.id
+  )
+  on conflict (id) do update
+  set organization_id = v_org.id,
+      role = 'owner',
+      location_id = v_loc.id
+  returning * into v_prof;
+
+  return jsonb_build_object(
+    'organization_id', v_org.id,
+    'location_id', v_loc.id,
+    'owner_profile_id', v_prof.id,
+    'status', 'success'
+  );
+end;
+$$;
+
 -- Ensure bootstrap_organization cannot be called from client APIs
-do $$ begin
-  revoke execute on function public.bootstrap_organization(
-    uuid, text, text, double precision, double precision, integer
-  ) from public, anon, authenticated;
-  grant execute on function public.bootstrap_organization(
-    uuid, text, text, double precision, double precision, integer
-  ) to service_role;
-exception when undefined_function then null;
-end $$;
+revoke execute on function public.bootstrap_organization(
+  uuid, text, text, double precision, double precision, integer
+) from public, anon, authenticated;
+grant execute on function public.bootstrap_organization(
+  uuid, text, text, double precision, double precision, integer
+) to service_role;

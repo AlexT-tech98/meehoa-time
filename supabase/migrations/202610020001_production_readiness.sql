@@ -623,7 +623,10 @@ revoke execute on function public.lock_payroll_period(uuid) from public, anon;
 grant execute on function public.lock_payroll_period(uuid) to authenticated;
 
 -- bootstrap is an installation-only function, never a client API.
-revoke execute on function public.bootstrap_organization(uuid, text, text, double precision, double precision, integer) from public, anon, authenticated;
+do $$ begin
+  revoke execute on function public.bootstrap_organization(uuid, text, text, double precision, double precision, integer) from public, anon, authenticated;
+exception when undefined_function then null;
+end $$;
 
 -- RLS helper functions are required by authenticated policies but not anonymous clients.
 revoke execute on function public.current_org() from public, anon;
