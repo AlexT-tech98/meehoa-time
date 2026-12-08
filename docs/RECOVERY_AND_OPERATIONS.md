@@ -1,9 +1,9 @@
 # MEEHOA TIME — Hướng dẫn Khôi phục, Thử nghiệm iPhone & Bàn giao Triển khai
 
 > **Kết luận trạng thái hiện tại:** **CHƯA SẴN SÀNG DEPLOY**  
-> 1. **Kho Supabase sạch (`MEEHOA TIME` / `kuawjxyzmbdnrrzbadob`):** **ĐÃ DỰNG, KHỚP LỊCH SỬ `9/9` & ĐẠT E2E BẰNG TÀI KHOẢN GIẢ** (`202609160001` → `202612090002`, `17/17` bảng bật RLS, 2 Edge Functions `ACTIVE` với `admin-staff` v2 siết mật khẩu, kịch bản `T1–T6`, đối chiếu lương VND, khóa kỳ, `Duyệt đơn` rõ nghĩa, `Đổi ca` 2 chiều và ma trận phân quyền 4 vai trò).  
+> 1. **Kho Supabase sạch (`MEEHOA TIME` / `kuawjxyzmbdnrrzbadob`):** **ĐÃ DỰNG, KHỚP LỊCH SỬ `10/10` & ĐẠT E2E BẰNG TÀI KHOẢN GIẢ** (`202609160001` → `202612090003`, `19/19` bảng bật RLS, 2 Edge Functions `ACTIVE` với `admin-staff` v2 siết mật khẩu, kịch bản `T1–T6`, đối chiếu lương VND, khóa kỳ, `Duyệt đơn`, `Đổi ca` 2 chiều, phân quyền 4 vai trò, **Nhân lương theo ngày** & **Làm thêm ngoài ca `1×` thử nghiệm**).  
 > 2. **iPhone Safari tại tiệm:** **Đã đạt phần ngoài vùng** (anh đã thử thực tế ngoài vùng `120m` và hệ thống báo **`Ngoài phạm vi`**); **CHƯA ĐẠT phần trong vùng `120m`** (chưa thử check-in → check-out → tải lại trên bản nối kho thật tại tiệm).  
-> 3. **Chính sách tiền công chưa chốt (3 mục):** Chủ tiệm đã chốt **lương theo giờ** cho luồng vận hành hiện tại; **3 mục ngày lễ, tăng ca (OT), cách trả phần phút lẻ sau duyệt OT** xem bảng chốt chi tiết kèm nguồn luật tại [GO_LIVE_AND_SECURITY_RUNBOOK.md](./GO_LIVE_AND_SECURITY_RUNBOOK.md).  
+> 3. **Công thức thử nghiệm (`202612090003` — CHƯA dùng trả lương thực tế):** Đã thay phương án hệ số cố định `1.5×` trước đây bằng **Nhân lương theo ngày** (Chủ tiệm tự cấu hình cho công trong ca, ca qua nửa đêm tách theo giờ VN `UTC+7`) và **Làm thêm ngoài ca tách riêng `1×` thử nghiệm** (`đúng số phút xác nhận × đơn giá giờ quy đổi`, không làm tròn xuống, không nhân hệ số ngày/OT). Xem chi tiết tại [GO_LIVE_AND_SECURITY_RUNBOOK.md](./GO_LIVE_AND_SECURITY_RUNBOOK.md).  
 > 4. **Phạm vi bảo toàn:** **Chưa thay đổi** DNS `meehoasg.com`, cài đặt GitHub Pages `chamcong.meehoasg.com`, nhánh `main` (`62cd2d5`), hay nhóm `meehoasgg` / kho OPS (`zxnfhshnavbmvdthrmrd`).
 
 ---
@@ -43,15 +43,18 @@
 1. **Lỗi nạp biến môi trường (`lib/supabase.ts`):** trước đây kiểm tra `'env' in import.meta`, khiến bản tĩnh `build:static` báo `"Supabase chưa được cấu hình"`. Đã sửa sang đọc trực tiếp `import.meta.env?.VITE_*`; xác minh bundle không còn `'env' in import.meta` và không chứa `mock-acceptance-store`.
 2. **Làm rõ màn hình `Duyệt đơn` (`ApprovalsTab`, `data-service.ts`, `202612090001`):** tách riêng `Thiếu lượt chấm`, `Tăng ca` và `Lịch sử đã xử lý`; hiển thị người gửi, ngày, ca lịch, giờ vào/ra thực tế gốc và tác động giờ công; phân biệt `Cảnh báo tự động từ hệ thống` với giải trình/đơn OT nhân viên; hiển thị rõ `Chưa có giải trình` và chặn duyệt mù (`EXPLICIT_PAYABLE_CONFIRMATION_REQUIRED`), không tự cộng đủ ca; thay `"Duyệt & Cộng Payable"` bằng `Xem & xác nhận giờ công` và `Duyệt <phút> phút tăng ca`; giữ nguyên giờ chấm gốc và lưu người duyệt, thời điểm, ghi chú.
 3. **Chức năng `Đổi ca` 2 chiều trong `Lịch làm` (`ScheduleTab`, `shift_swap_requests`, `202612090001`):** hoán đổi trực tiếp 2 ca đã xếp giữa 2 nhân viên (không có làm thay 1 chiều, không cần quản lý duyệt, không vào `Duyệt đơn`); hiển thị rõ lịch TRƯỚC/SAU; giữ nguyên lịch khi chờ/từ chối/hủy; khi đồng ý khóa transaction kiểm tra lại đúng người, đúng giờ, chưa bắt đầu, chưa chấm công, không trùng lịch (kể cả ca qua đêm) và tự hủy yêu cầu cạnh tranh; lưu lịch trước/sau, người đồng ý và thời điểm đổi.
-4. **Sửa race condition reset tab sau đăng nhập (`app/page.tsx`):** gắn `loadedUserIdRef` và bỏ qua `TOKEN_REFRESHED` để `checkAuthAndLoad()` chỉ gán tab mặc định một lần khi chuyển tài khoản, không đẩy người dùng quay lại `Tổng quan` khi chuyển sang `Duyệt đơn` hay `Lịch làm`. Phiên bản staging hiện tại là **`61db222d-1747-4994-a6d7-960e5b66fec7`** trên `meehoa-time-staging.meehoasg.workers.dev`.
+4. **Sửa race condition reset tab sau đăng nhập (`app/page.tsx`):** gắn `loadedUserIdRef` và bỏ qua `TOKEN_REFRESHED` để `checkAuthAndLoad()` chỉ gán tab mặc định một lần khi chuyển tài khoản, không đẩy người dùng quay lại `Tổng quan` khi chuyển sang `Duyệt đơn` hay `Lịch làm`. Phiên bản staging hiện tại là **`4405c130-00e7-440b-a70f-e36a50ce854f`** trên `meehoa-time-staging.meehoasg.workers.dev`.
+5. **Mục `Nhân lương theo ngày` & `Làm thêm ngoài ca 1×` (`202612090003`):**
+   - Trong **`Cài đặt → Nhân lương theo ngày`**: **chỉ Chủ tiệm (`owner`)** được cài/đổi/đưa về `1×` cho 1 ngày, nhiều ngày lẻ hoặc khoảng ngày; ngày không cài tính `1×`; ghi đè ngày cũ không nhân chồng; lưu `day_multiplier_histories`; tự hiện nhãn trên `Lịch làm` (gồm ca qua nửa đêm tách theo ngày VN và thẻ `Đổi ca`) và tách dòng tiền trên `Bảng lương`; không tính lại kỳ lương đã khóa.
+   - **Làm thêm ngoài ca đã xác nhận (bản thử nghiệm):** giữ nguyên giờ chấm gốc và quy tắc trễ tối đa `5` phút; tách dòng riêng tính theo đúng `số phút xác nhận × đơn giá giờ quy đổi (1×)`, không làm tròn xuống và không tự nhân hệ số ngày/OT.
 
 ---
 
-## 4. Đối chiếu cấu trúc, lịch sử cài đặt `9/9` & lưu trữ mã nguồn
+## 4. Đối chiếu cấu trúc, lịch sử cài đặt `10/10` & lưu trữ mã nguồn
 
-- **Lưu trữ bản mã đã kiểm thử:** Toàn bộ mã nguồn, `9` file SQL migration, Edge Functions và bộ tài liệu vận hành/bảo mật/bảng chốt lương ([GO_LIVE_AND_SECURITY_RUNBOOK.md](./GO_LIVE_AND_SECURITY_RUNBOOK.md)) được lưu kiểm soát phiên bản trên nhánh **`fix/meehoa-time-recovery`** của repo `https://github.com/AlexT-tech98/meehoa-time` (chưa merge vào `main`).
-- **Đối chiếu lịch sử cài đặt để lần sau KHÔNG chạy lại 9 bước đã cài:**
-  - Bảng `supabase_migrations.schema_migrations` trên `kuawjxyzmbdnrrzbadob` đã được căn khớp **1:1** với tiền tố 9 file trong `supabase/migrations/`:
+- **Lưu trữ bản mã đã kiểm thử:** Toàn bộ mã nguồn, `10` file SQL migration, Edge Functions và bộ tài liệu vận hành/bảo mật/bảng chốt lương ([GO_LIVE_AND_SECURITY_RUNBOOK.md](./GO_LIVE_AND_SECURITY_RUNBOOK.md)) được lưu kiểm soát phiên bản trên nhánh **`fix/meehoa-time-recovery`** của repo `https://github.com/AlexT-tech98/meehoa-time` (chưa merge vào `main`).
+- **Đối chiếu lịch sử cài đặt để lần sau KHÔNG chạy lại 10 bước đã cài:**
+  - Bảng `supabase_migrations.schema_migrations` trên `kuawjxyzmbdnrrzbadob` đã được căn khớp **1:1** với tiền tố 10 file trong `supabase/migrations/`:
     1. `202609160001` — `202609160001_initial_schema`
     2. `202609160002` — `202609160002_functions`
     3. `202609160003` — `202609160003_v1_complete_schema`
@@ -61,19 +64,19 @@
     7. `202612070001` — `202612070001_recovery_production_readiness`
     8. `202612090001` — `202612090001_approvals_and_shift_swap`
     9. `202612090002` — `202612090002_security_role_hardening`
-  - **Cấu trúc đã đối chiếu:** `17/17` bảng `public` đã bật RLS (`relrowsecurity = true`), thu hồi toàn bộ quyền `anon` trên `17` bảng + `payroll_fund_realtime`, thu hồi ghi trực tiếp cho `authenticated` trên các bảng ghi qua RPC, trigger `private.guard_profiles_mutation()` chặn `admin -> owner` và sửa lương ngoài `save_staff_compensation`, view `public.payroll_fund_realtime` bật `{security_invoker=true}`, `6` trigger bảo vệ (`shifts`, `payroll_*`, `profiles`), `1` hàm `public.capture_attendance` duy nhất (9 tham số), `5` RPC duyệt/đổi ca mới/cập nhật, `10` hàm nội bộ trong schema `private`, và 2 Edge Functions `ACTIVE` (`employee-login` `verify_jwt: false`, `admin-staff` v2 `verify_jwt: true`).
-  - Nhờ khớp `version` 1:1, lần triển khai sau bằng `supabase db push` (hoặc tạo migration mới `> 202612090002` khi chốt 3 hệ số lương) sẽ nhận diện đủ `9/9` và **chỉ chạy phần bổ sung mới**, không chạy lại 9 bước đã cài.
+    10. `202612090003` — `202612090003_day_multipliers_and_trial_extra_time`
+  - **Cấu trúc đã đối chiếu:** **`19/19` bảng `public`** đã bật RLS (`relrowsecurity = true`), thu hồi toàn bộ quyền `anon` trên tất cả bảng + `payroll_fund_realtime`, thu hồi ghi trực tiếp cho `authenticated` trên các bảng ghi qua RPC (gồm `day_multipliers` & `day_multiplier_histories`), trigger `private.guard_profiles_mutation()` chặn `admin -> owner` và sửa lương ngoài `save_staff_compensation`, view `public.payroll_fund_realtime` bật `{security_invoker=true}`, và 2 Edge Functions `ACTIVE` (`employee-login` `verify_jwt: false`, `admin-staff` v2 `verify_jwt: true`).
+  - Nhờ khớp `version` 1:1, lần triển khai sau bằng `supabase db push` (hoặc tạo migration mới `> 202612090003` khi chốt công thức chính thức) sẽ nhận diện đủ `10/10` và **chỉ chạy phần bổ sung mới**, không chạy lại 10 bước đã cài.
 
 ---
 
-## 5. Chính sách đã chốt vs. 3 mục CHƯA tự đặt
+## 5. Chính sách đang chạy thử vs. Cần chốt trước khi chi trả thật
 
-| Chính sách | Trạng thái | Giá trị thử nghiệm đang dùng trên kho test | Cần anh chốt trước khi tính lương thật |
+| Chính sách | Trạng thái | Công thức / Giá trị thử nghiệm đang dùng | Lưu ý trước khi chi trả thật |
 |---|---|---|---|
-| **Tính lương theo giờ cho luồng hiện tại** | **ĐÃ CHỐT** | `(phút_hợp_lệ / 60) × đơn_giá_giờ` | Không còn là điểm nghẽn cho đợt triển khai này |
-| **1. Hệ số ngày lễ** | **CHƯA CHỐT** | Tách riêng `holiday_minutes`, tạm để `holiday_amount = 0`, `holiday_multiplier = null` | Anh chốt hệ số ngày lễ |
-| **2. Hệ số tăng ca (OT)** | **CHƯA CHỐT** | Tạm dùng **`1.5×`** làm số thử | Anh chốt hệ số tăng ca |
-| **3. Cách trả phần phút lẻ sau duyệt OT** | **CHƯA CHỐT** | Tạm tính theo **số phút chính xác** sau duyệt | Anh chốt trả từng phút chính xác hay làm tròn block (`15p`/`30p`) |
+| **Tính lương theo giờ & Trễ tối đa `5` phút** | **ĐÃ CHỐT** | `(phút_hợp_lệ / 60) × đơn_giá_giờ`, trễ `≤5p` và đủ giờ còn lại tính đủ ca; giữ nguyên giờ chấm gốc | Đang áp dụng |
+| **Nhân lương theo ngày (giờ công trong ca)** | **CHẠY THỬ** | Chủ tiệm tự cài ngày & hệ số (`1×` mặc định, không nhân chồng, ca qua nửa đêm tách theo giờ VN `UTC+7`) | Anh nghiệm thu giao diện & số tiền đối chiếu |
+| **Làm thêm ngoài ca đã xác nhận** | **CHƯA CHỐT (CHẠY THỬ `1×`)** | Tách dòng riêng = **`số phút xác nhận × đơn giá giờ (1×)`**, không làm tròn xuống, không tự nhân hệ số ngày/OT | **Không dùng số thử để chi trả thật** trước khi anh chốt công thức OT/ngày lễ chính thức |
 
 ---
 

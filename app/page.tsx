@@ -31,7 +31,12 @@ import {
 } from 'lucide-react';
 import { hasSupabase, supabase } from '@/lib/supabase';
 import { Switch } from '@/components/ui/switch';
-import { distanceMeters, formatExtraAfterShiftWarning } from '@/lib/time-engine';
+import {
+  distanceMeters,
+  formatExtraAfterShiftWarning,
+  formatMultiplierVi,
+  splitShiftByVnDate,
+} from '@/lib/time-engine';
 import {
   getSession,
   signIn,
@@ -65,11 +70,17 @@ import {
   refreshPayrollPeriod,
   lockPayroll,
   fetchWageHistories,
+  fetchDayMultipliers,
+  fetchDayMultiplierHistories,
+  upsertDayMultipliers,
+  removeDayMultiplier,
   isMockAcceptanceEnabled,
   provisionStaff,
   bulkProvisionStaff,
   resetStaffPassword,
   ApprovalItemData,
+  DbDayMultiplier,
+  DbDayMultiplierHistory,
   DbOvertimeRequest,
   DbPayrollLine,
   DbPayrollPeriod,
@@ -208,6 +219,61 @@ function formatDateTimeVi(iso?: string | null): string {
   });
 }
 
+function parseGridCellBounds(
+  dayIso: string,
+  shiftStr: string,
+): { startsAt: string; endsAt: string } | null {
+  if (!shiftStr || shiftStr === 'OFF') return null;
+  const parts = shiftStr.split('–');
+  if (parts.length !== 2) return null;
+  const sTrim = parts[0].trim();
+  const eTrim = parts[1].trim();
+  const [sH, sM] = sTrim.split(':').map(Number);
+  const [eH, eM] = eTrim.split(':').map(Number);
+  if (Number.isNaN(sH) || Number.isNaN(eH)) return null;
+  let endDayIso = dayIso;
+  if (eH * 60 + (eM || 0) <= sH * 60 + (sM || 0)) {
+    const nextDay = new Date(`${dayIso}T12:00:00+07:00`);
+    nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+    endDayIso = nextDay.toISOString().slice(0, 10);
+  }
+  return {
+    startsAt: `${dayIso}T${sTrim}:00+07:00`,
+    endsAt: `${endDayIso}T${eTrim}:00+07:00`,
+  };
+}
+
+function buildShiftDaySplitNote(
+  startsAt: string,
+  endsAt: string,
+  dayMultiplierMap: Map<string, DbDayMultiplier>,
+): { hasMultiplier: boolean; text: string } | null {
+  const segments = splitShiftByVnDate(startsAt, endsAt);
+  if (segments.length === 0) return null;
+  const hasMultiplier = segments.some((seg) => {
+    const rule = dayMultiplierMap.get(seg.workDate);
+    return rule && rule.multiplier !== 1;
+  });
+  if (segments.length === 1) {
+    const dm = dayMultiplierMap.get(segments[0].workDate);
+    if (!dm || dm.multiplier === 1) return null;
+    return {
+      hasMultiplier: true,
+      text: `${formatMultiplierVi(dm.multiplier)}${dm.label ? ` · ${dm.label}` : ''}`,
+    };
+  }
+  const parts = segments.map((seg) => {
+    const dm = dayMultiplierMap.get(seg.workDate);
+    const mult = dm ? dm.multiplier : 1;
+    const hText = `${Math.round((seg.minutes / 60) * 10) / 10}g`;
+    return `${seg.dateLabel}: ${formatMultiplierVi(mult)} (${hText})`;
+  });
+  return {
+    hasMultiplier,
+    text: parts.join(' · '),
+  };
+}
+
 function formatBusinessError(err: unknown, fallback: string): string {
   const raw =
     err instanceof Error
@@ -216,6 +282,12 @@ function formatBusinessError(err: unknown, fallback: string): string {
         ? String((err as { message: unknown }).message)
         : '';
   const codeMap: Array<[string, string]> = [
+    [
+      'OWNER_REQUIRED_FOR_DAY_MULTIPLIER',
+      'Chỉ chủ tiệm (Owner) mới được cài hoặc đổi hệ số nhân lương theo ngày.',
+    ],
+    ['DAY_MULTIPLIER_DATES_REQUIRED', 'Vui lòng chọn ít nhất một ngày để áp dụng hệ số.'],
+    ['INVALID_DAY_MULTIPLIER', 'Hệ số nhân lương phải lớn hơn 0 và không vượt quá 10×.'],
     [
       'EXPLICIT_PAYABLE_CONFIRMATION_REQUIRED',
       'Thiếu lượt chấm và chưa có giải trình: vui lòng nhập rõ số phút công xác nhận.',
@@ -546,6 +618,8 @@ export default function Home() {
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [swappableShifts, setSwappableShifts] = useState<SwappableShiftItem[]>([]);
   const [shiftSwaps, setShiftSwaps] = useState<ShiftSwapRequestData[]>([]);
+  const [dayMultipliers, setDayMultipliers] = useState<DbDayMultiplier[]>([]);
+  const [dayMultiplierHistories, setDayMultiplierHistories] = useState<DbDayMultiplierHistory[]>([]);
   const [currentPeriod, setCurrentPeriod] = useState<DbPayrollPeriod | null>(null);
   const [payrollLocked, setPayrollLocked] = useState(false);
   const loadedUserIdRef = useRef<string | null>(null);
@@ -599,6 +673,13 @@ export default function Home() {
           const approvalsData = await fetchPendingApprovals(prof.organization_id);
           setApprovals(approvalsData);
 
+          const [dmList, dmHistories] = await Promise.all([
+            fetchDayMultipliers(prof.organization_id),
+            fetchDayMultiplierHistories(prof.organization_id),
+          ]);
+          setDayMultipliers(dmList);
+          setDayMultiplierHistories(dmHistories);
+
           const period = await refreshPayrollPeriod();
           setCurrentPeriod(period);
           setPayrollLocked(period?.status === 'locked' || period?.status === 'paid');
@@ -619,6 +700,9 @@ export default function Home() {
           );
         } else {
           setStaffList([user]);
+          const dmList = await fetchDayMultipliers(prof.organization_id);
+          setDayMultipliers(dmList);
+          setDayMultiplierHistories([]);
           const period = await fetchCurrentPayrollPeriod(prof.organization_id);
           setCurrentPeriod(period);
           setPayrollLocked(period?.status === 'locked' || period?.status === 'paid');
@@ -788,6 +872,14 @@ export default function Home() {
         { event: '*', schema: 'public', table: 'shift_swap_requests' },
         () => {
           void refreshScheduleAndSwaps();
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'day_multipliers' },
+        () => {
+          void fetchDayMultipliers(orgId).then(setDayMultipliers);
+          if (isMgr) void fetchDayMultiplierHistories(orgId).then(setDayMultiplierHistories);
         },
       )
       .subscribe();
@@ -984,6 +1076,12 @@ export default function Home() {
           : `Đã lưu ${shiftsToInsert.length} ca làm việc vào Supabase`,
       );
       await refreshScheduleAndSwaps();
+      if (isManager) {
+        const period = await refreshPayrollPeriod();
+        setCurrentPeriod(period);
+        setPayrollLocked(period?.status === 'locked' || period?.status === 'paid');
+        if (period) setPayrollLines(await fetchPayrollLines(period.id));
+      }
     } catch (err: unknown) {
       console.error('Failed to save shifts:', err);
       const msg = err instanceof Error ? err.message : 'Lỗi khi lưu ca';
@@ -1004,6 +1102,57 @@ export default function Home() {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Lỗi khóa bảng lương';
       setToast('Lỗi khóa bảng lương: ' + msg);
+    }
+  };
+
+  const handleUpsertDayMultipliers = async (input: {
+    dates: string[];
+    multiplier: number;
+    label?: string;
+    note?: string;
+  }) => {
+    if (!activeUser?.organizationId) return;
+    try {
+      await upsertDayMultipliers(input);
+      const [dmList, dmHistories] = await Promise.all([
+        fetchDayMultipliers(activeUser.organizationId),
+        fetchDayMultiplierHistories(activeUser.organizationId),
+      ]);
+      setDayMultipliers(dmList);
+      setDayMultiplierHistories(dmHistories);
+      const period = await refreshPayrollPeriod();
+      setCurrentPeriod(period);
+      setPayrollLocked(period?.status === 'locked' || period?.status === 'paid');
+      if (period) setPayrollLines(await fetchPayrollLines(period.id));
+      setToast(
+        `Đã lưu hệ số ${formatMultiplierVi(input.multiplier)} cho ${input.dates.length} ngày và cập nhật kỳ lương mở.`,
+      );
+    } catch (err: unknown) {
+      const msg = formatBusinessError(err, 'Không thể lưu hệ số nhân lương theo ngày');
+      setToast('Lỗi cài đặt hệ số: ' + msg);
+      throw err;
+    }
+  };
+
+  const handleRemoveDayMultiplier = async (input: { workDate: string; note?: string }) => {
+    if (!activeUser?.organizationId) return;
+    try {
+      await removeDayMultiplier(input);
+      const [dmList, dmHistories] = await Promise.all([
+        fetchDayMultipliers(activeUser.organizationId),
+        fetchDayMultiplierHistories(activeUser.organizationId),
+      ]);
+      setDayMultipliers(dmList);
+      setDayMultiplierHistories(dmHistories);
+      const period = await refreshPayrollPeriod();
+      setCurrentPeriod(period);
+      setPayrollLocked(period?.status === 'locked' || period?.status === 'paid');
+      if (period) setPayrollLines(await fetchPayrollLines(period.id));
+      setToast(`Đã đưa ngày ${input.workDate} về mức chuẩn 1×.`);
+    } catch (err: unknown) {
+      const msg = formatBusinessError(err, 'Không thể xóa hệ số ngày');
+      setToast('Lỗi cập nhật hệ số: ' + msg);
+      throw err;
     }
   };
 
@@ -1292,6 +1441,7 @@ export default function Home() {
             activeUser={activeUser}
             swappableShifts={swappableShifts}
             shiftSwaps={shiftSwaps}
+            dayMultipliers={dayMultipliers}
             onRequestSwap={handleRequestShiftSwap}
             onRespondSwap={handleRespondShiftSwap}
             onCancelSwap={handleCancelShiftSwap}
@@ -1349,6 +1499,7 @@ export default function Home() {
 
         {tab === 'settings' && (
           <SettingsTab
+            activeUser={activeUser}
             settings={shopSettings}
             onUpdateSettings={handleUpdateShopSettings}
             staff={staffList}
@@ -1357,6 +1508,10 @@ export default function Home() {
             onAddNewStaff={handleAddNewStaff}
             wageHistories={wageHistories}
             onAddWageHistory={(wh) => setWageHistories((prev) => [wh, ...prev])}
+            dayMultipliers={dayMultipliers}
+            dayMultiplierHistories={dayMultiplierHistories}
+            onSaveDayMultipliers={handleUpsertDayMultipliers}
+            onRemoveDayMultiplier={handleRemoveDayMultiplier}
             onSaved={(msg) => setToast(msg)}
           />
         )}
@@ -1671,9 +1826,11 @@ function OverviewTab({
 function SwapComparisonBox({
   before,
   after,
+  dayMultiplierMap,
 }: {
   before: ShiftSwapRequestData['before_schedule'];
   after: ShiftSwapRequestData['after_schedule'];
+  dayMultiplierMap?: Map<string, DbDayMultiplier>;
 }) {
   const columns = [
     { title: 'Lịch TRƯỚC khi đổi', side: before, accent: 'bg-muted/50 border-border' },
@@ -1685,33 +1842,77 @@ function SwapComparisonBox({
   ];
   return (
     <div className="mt-3 grid gap-2.5 sm:grid-cols-2">
-      {columns.map((col) => (
-        <div key={col.title} className={`rounded-2xl border p-3 text-xs ${col.accent}`}>
-          <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-            {col.title}
-          </p>
-          <div className="mt-2 space-y-1.5">
-            <div className="flex flex-wrap items-baseline justify-between gap-1">
-              <span className="font-bold text-foreground">
-                {col.side.requester.full_name}
-                {col.side.requester.employee_code ? ` (${col.side.requester.employee_code})` : ''}
-              </span>
-              <span className="font-semibold text-primary">
-                {formatShiftSlotVn(col.side.requester.starts_at, col.side.requester.ends_at)}
-              </span>
-            </div>
-            <div className="flex flex-wrap items-baseline justify-between gap-1">
-              <span className="font-bold text-foreground">
-                {col.side.target.full_name}
-                {col.side.target.employee_code ? ` (${col.side.target.employee_code})` : ''}
-              </span>
-              <span className="font-semibold text-primary">
-                {formatShiftSlotVn(col.side.target.starts_at, col.side.target.ends_at)}
-              </span>
+      {columns.map((col) => {
+        const reqSplit = dayMultiplierMap
+          ? buildShiftDaySplitNote(
+              col.side.requester.starts_at,
+              col.side.requester.ends_at,
+              dayMultiplierMap,
+            )
+          : null;
+        const tgtSplit = dayMultiplierMap
+          ? buildShiftDaySplitNote(
+              col.side.target.starts_at,
+              col.side.target.ends_at,
+              dayMultiplierMap,
+            )
+          : null;
+        return (
+          <div key={col.title} className={`rounded-2xl border p-3 text-xs ${col.accent}`}>
+            <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+              {col.title}
+            </p>
+            <div className="mt-2 space-y-1.5">
+              <div>
+                <div className="flex flex-wrap items-baseline justify-between gap-1">
+                  <span className="font-bold text-foreground">
+                    {col.side.requester.full_name}
+                    {col.side.requester.employee_code
+                      ? ` (${col.side.requester.employee_code})`
+                      : ''}
+                  </span>
+                  <span className="font-semibold text-primary">
+                    {formatShiftSlotVn(col.side.requester.starts_at, col.side.requester.ends_at)}
+                  </span>
+                </div>
+                {reqSplit && (
+                  <p
+                    className={`mt-0.5 inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${
+                      reqSplit.hasMultiplier
+                        ? 'border-amber-200 bg-amber-100 text-amber-900'
+                        : 'border-slate-200 bg-slate-100 text-slate-700'
+                    }`}
+                  >
+                    {reqSplit.text}
+                  </p>
+                )}
+              </div>
+              <div>
+                <div className="flex flex-wrap items-baseline justify-between gap-1">
+                  <span className="font-bold text-foreground">
+                    {col.side.target.full_name}
+                    {col.side.target.employee_code ? ` (${col.side.target.employee_code})` : ''}
+                  </span>
+                  <span className="font-semibold text-primary">
+                    {formatShiftSlotVn(col.side.target.starts_at, col.side.target.ends_at)}
+                  </span>
+                </div>
+                {tgtSplit && (
+                  <p
+                    className={`mt-0.5 inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${
+                      tgtSplit.hasMultiplier
+                        ? 'border-amber-200 bg-amber-100 text-amber-900'
+                        : 'border-slate-200 bg-slate-100 text-slate-700'
+                    }`}
+                  >
+                    {tgtSplit.text}
+                  </p>
+                )}
+              </div>
             </div>
           </div>
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }
@@ -1727,6 +1928,7 @@ function ScheduleTab({
   activeUser,
   swappableShifts,
   shiftSwaps,
+  dayMultipliers,
   onRequestSwap,
   onRespondSwap,
   onCancelSwap,
@@ -1742,6 +1944,7 @@ function ScheduleTab({
   activeUser: UserProfile;
   swappableShifts: SwappableShiftItem[];
   shiftSwaps: ShiftSwapRequestData[];
+  dayMultipliers: DbDayMultiplier[];
   onRequestSwap: (input: {
     requesterShiftId: string;
     targetShiftId: string;
@@ -1769,6 +1972,16 @@ function ScheduleTab({
   const [swapSubmitting, setSwapSubmitting] = useState(false);
   const [swapError, setSwapError] = useState('');
   const [busySwapId, setBusySwapId] = useState<string | null>(null);
+
+  const dayMultiplierMap = useMemo(() => {
+    const map = new Map<string, DbDayMultiplier>();
+    for (const dm of dayMultipliers) {
+      if (dm.active !== false && Number(dm.multiplier) !== 1) {
+        map.set(dm.work_date, dm);
+      }
+    }
+    return map;
+  }, [dayMultipliers]);
 
   const mySwappableShifts = useMemo(
     () => swappableShifts.filter((s) => s.employee_id === activeUser.id),
@@ -2014,25 +2227,39 @@ function ScheduleTab({
               <th className="sticky left-0 z-20 w-44 border-b border-r bg-[#f4f7f4] px-4 py-3 text-left text-xs font-bold text-muted-foreground">
                 NHÂN VIÊN
               </th>
-              {weekDays.map((day) => (
-                <th
-                  key={day.iso}
-                  className={`min-w-[110px] border-b border-r px-2 py-3 text-center last:border-r-0 ${
-                    day.today
-                      ? 'bg-emerald-50 text-emerald-900'
-                      : 'bg-[#f4f7f4]'
-                  }`}
-                >
-                  <span
-                    className={`block text-xs font-bold ${day.today ? 'text-primary' : ''}`}
+              {weekDays.map((day) => {
+                const dm = dayMultiplierMap.get(day.iso);
+                return (
+                  <th
+                    key={day.iso}
+                    className={`min-w-[120px] border-b border-r px-2 py-3 text-center last:border-r-0 ${
+                      day.today
+                        ? 'bg-emerald-50 text-emerald-900'
+                        : dm
+                          ? 'bg-amber-50/70 text-amber-950'
+                          : 'bg-[#f4f7f4]'
+                    }`}
                   >
-                    {day.short}
-                  </span>
-                  <span className="mt-0.5 block text-[11px] font-medium text-muted-foreground">
-                    {day.date}
-                  </span>
-                </th>
-              ))}
+                    <span
+                      className={`block text-xs font-bold ${day.today ? 'text-primary' : ''}`}
+                    >
+                      {day.short}
+                    </span>
+                    <span className="mt-0.5 block text-[11px] font-medium text-muted-foreground">
+                      {day.date}
+                    </span>
+                    {dm && (
+                      <span
+                        title={dm.label || `Nhân lương ${formatMultiplierVi(dm.multiplier)}`}
+                        className="mt-1 inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900"
+                      >
+                        {formatMultiplierVi(dm.multiplier)}
+                        {dm.label ? ` · ${dm.label}` : ''}
+                      </span>
+                    )}
+                  </th>
+                );
+              })}
               <th className="w-20 border-b bg-[#f4f7f4] px-3 py-3 text-center text-xs font-bold text-muted-foreground">
                 TỔNG
               </th>
@@ -2076,6 +2303,14 @@ function ScheduleTab({
                   {shifts.map((shift, dayIndex) => {
                     const isToday = weekDays[dayIndex]?.today;
                     const isOff = shift === 'OFF';
+                    const cellBounds = parseGridCellBounds(weekDays[dayIndex].iso, shift);
+                    const splitNote = cellBounds
+                      ? buildShiftDaySplitNote(
+                          cellBounds.startsAt,
+                          cellBounds.endsAt,
+                          dayMultiplierMap,
+                        )
+                      : null;
                     return (
                       <td
                         key={`${name}-${dayIndex}`}
@@ -2089,10 +2324,23 @@ function ScheduleTab({
                           className={`group min-h-14 w-full rounded-xl border p-1.5 text-center text-xs font-bold transition ${
                             isOff
                               ? 'border-transparent bg-muted/60 text-muted-foreground hover:border-border'
-                              : 'border-emerald-100 bg-emerald-50 text-emerald-800 hover:border-primary hover:shadow-xs'
+                              : splitNote?.hasMultiplier
+                                ? 'border-amber-300 bg-amber-50/90 text-amber-950 hover:border-amber-500 hover:shadow-xs'
+                                : 'border-emerald-100 bg-emerald-50 text-emerald-800 hover:border-primary hover:shadow-xs'
                           }`}
                         >
-                          <span>{shift}</span>
+                          <span className="block">{shift}</span>
+                          {splitNote && (
+                            <span
+                              className={`mt-1 inline-block rounded-md px-1.5 py-0.5 text-[10px] leading-tight font-bold ${
+                                splitNote.hasMultiplier
+                                  ? 'bg-amber-200/80 text-amber-950'
+                                  : 'bg-white/80 text-emerald-900 border border-emerald-200/70'
+                              }`}
+                            >
+                              {splitNote.text}
+                            </span>
+                          )}
                           {isManager && (
                             <span className="mt-1 hidden text-[10px] font-normal opacity-70 group-hover:block">
                               Chỉnh
@@ -2167,7 +2415,7 @@ function ScheduleTab({
                       </p>
                     )}
 
-                    <SwapComparisonBox before={swap.before_schedule} after={swap.after_schedule} />
+                    <SwapComparisonBox before={swap.before_schedule} after={swap.after_schedule} dayMultiplierMap={dayMultiplierMap} />
 
                     <p className="mt-2.5 text-[11px] text-muted-foreground">
                       Khi bấm Đồng ý, hệ thống kiểm tra lại cả hai ca còn đúng người, chưa bắt đầu,
@@ -2217,7 +2465,7 @@ function ScheduleTab({
                       <p className="mt-1.5 text-xs text-muted-foreground">Lời nhắn: {swap.note}</p>
                     )}
 
-                    <SwapComparisonBox before={swap.before_schedule} after={swap.after_schedule} />
+                    <SwapComparisonBox before={swap.before_schedule} after={swap.after_schedule} dayMultiplierMap={dayMultiplierMap} />
 
                     <div className="mt-3 flex justify-end">
                       <button
@@ -2263,7 +2511,7 @@ function ScheduleTab({
                             : 'Đã hủy'}
                       </span>
                     </div>
-                    <SwapComparisonBox before={swap.before_schedule} after={swap.after_schedule} />
+                    <SwapComparisonBox before={swap.before_schedule} after={swap.after_schedule} dayMultiplierMap={dayMultiplierMap} />
                     <p className="mt-2 text-[11px] text-muted-foreground">
                       {swap.status === 'accepted'
                         ? 'Người đồng ý'
@@ -2327,11 +2575,15 @@ function ScheduleTab({
                     onChange={(e) => setSelectedMyShiftId(e.target.value)}
                     className="mt-1.5 h-11 w-full rounded-xl border bg-background px-3 text-xs font-semibold outline-none focus:ring-2 focus:ring-primary/25"
                   >
-                    {mySwappableShifts.map((s) => (
-                      <option key={s.shift_id} value={s.shift_id}>
-                        {formatShiftSlotVn(s.starts_at, s.ends_at)}
-                      </option>
-                    ))}
+                    {mySwappableShifts.map((s) => {
+                      const split = buildShiftDaySplitNote(s.starts_at, s.ends_at, dayMultiplierMap);
+                      return (
+                        <option key={s.shift_id} value={s.shift_id}>
+                          {formatShiftSlotVn(s.starts_at, s.ends_at)}
+                          {split ? ` [${split.text}]` : ''}
+                        </option>
+                      );
+                    })}
                   </select>
                 )}
               </label>
@@ -2348,17 +2600,22 @@ function ScheduleTab({
                     onChange={(e) => setSelectedPeerShiftId(e.target.value)}
                     className="mt-1.5 h-11 w-full rounded-xl border bg-background px-3 text-xs font-semibold outline-none focus:ring-2 focus:ring-primary/25"
                   >
-                    {peerSwappableShifts.map((s) => (
-                      <option key={s.shift_id} value={s.shift_id}>
-                        {s.employee_name} ({s.employee_code}) · {formatShiftSlotVn(s.starts_at, s.ends_at)}
-                      </option>
-                    ))}
+                    {peerSwappableShifts.map((s) => {
+                      const split = buildShiftDaySplitNote(s.starts_at, s.ends_at, dayMultiplierMap);
+                      return (
+                        <option key={s.shift_id} value={s.shift_id}>
+                          {s.employee_name} ({s.employee_code}) · {formatShiftSlotVn(s.starts_at, s.ends_at)}
+                          {split ? ` [${split.text}]` : ''}
+                        </option>
+                      );
+                    })}
                   </select>
                 )}
               </label>
 
               {selectedMyShift && selectedPeerShift && (
                 <SwapComparisonBox
+                  dayMultiplierMap={dayMultiplierMap}
                   before={{
                     requester: {
                       employee_id: activeUser.id,
@@ -3003,6 +3260,10 @@ function ApprovalsTab({
                           </label>
                         </div>
 
+                        <p className="rounded-xl border border-blue-200 bg-blue-50/70 px-3 py-2 text-[11px] text-blue-900">
+                          Công thức thử nghiệm: phần làm thêm ngoài ca đã xác nhận được tách riêng trên Bảng lương và tính đúng số phút × đơn giá giờ quy đổi (1×), không nhân hệ số ngày hoặc hệ số tăng ca.
+                        </p>
+
                         <div className="flex flex-wrap gap-2">
                           <button
                             type="button"
@@ -3091,9 +3352,9 @@ function PayrollTab({
   return (
     <>
       <div className="mb-4 rounded-2xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs text-amber-900">
-        <p className="font-bold">Lưu ý quy tắc tính thử (chưa chốt chính thức):</p>
+        <p className="font-bold">Lưu ý công thức thử nghiệm (chưa dùng trả lương thực tế):</p>
         <p className="mt-0.5 text-amber-800">
-          Phần <strong>Công theo ca</strong>, <strong>OT đã duyệt</strong> và <strong>Nhân lương ngày lễ</strong> được tách riêng. Hệ số ngày lễ, hệ số OT và cách trả phút lẻ sau duyệt đang ở chế độ thử nghiệm chờ chủ tiệm chốt trước khi chi trả thật.
+          Phần <strong>Công trong ca (đã gồm nhân lương theo ngày)</strong> và <strong>Làm thêm ngoài ca đã xác nhận</strong> được tách dòng riêng để đối chiếu. Nhân lương theo ngày áp theo ngày Việt Nam (ca qua nửa đêm tách phần giờ từng ngày, không nhân chồng). Phần làm thêm ngoài ca đã xác nhận tính riêng bằng đúng số phút xác nhận × đơn giá giờ (1×), chưa chốt dùng để chi trả thật.
         </p>
       </div>
 
@@ -3153,11 +3414,22 @@ function PayrollTab({
 
             const regularMinutes = line?.regular_minutes || 0;
             const overtimeMinutes = line?.overtime_minutes || 0;
-            const holidayMinutes = line?.holiday_minutes || 0;
-            const pendingMinutes = line?.pending_minutes || 0;
+            const dayMultiplierMinutes = Number(
+              line?.day_multiplier_minutes ?? line?.holiday_minutes ?? 0,
+            );
+            const dayMultiplierAmount = Number(
+              line?.day_multiplier_amount ?? line?.holiday_amount ?? 0,
+            );
             const overtimeAmount = Number(line?.overtime_amount || 0);
-            const holidayAmount = Number(line?.holiday_amount || 0);
-            const regularAmount = Math.max(0, Number(line?.base_amount || 0) - overtimeAmount);
+            const regularBaseAmount1x = Math.max(
+              0,
+              Number(line?.base_amount || 0) - overtimeAmount - dayMultiplierAmount,
+            );
+            const inShiftTotalAmount = regularBaseAmount1x + dayMultiplierAmount;
+            const dayBreakdown = Array.isArray(line?.day_multiplier_breakdown)
+              ? line.day_multiplier_breakdown
+              : [];
+            const pendingMinutes = line?.pending_minutes || 0;
             const adjustmentAmount = Number(line?.adjustment_amount || 0);
             const pendingAmountLine = Number(line?.pending_amount || 0);
             const gross = Number(line?.gross_amount || 0);
@@ -3189,23 +3461,34 @@ function PayrollTab({
                     </div>
                     <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px]">
                       <span className="rounded-md bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-800">
-                        Công theo ca: {formatHours(regularMinutes)} ({formatMoney(regularAmount)})
-                      </span>
-                      <span className="rounded-md bg-blue-50 px-2 py-0.5 font-semibold text-blue-800">
-                        OT đã duyệt: {formatHours(overtimeMinutes)} ({formatMoney(overtimeAmount)})
+                        Công chuẩn trong ca (1×): {formatHours(regularMinutes)} ({formatMoney(regularBaseAmount1x)})
                       </span>
                       <span
                         className={`rounded-md px-2 py-0.5 font-semibold ${
-                          holidayMinutes > 0
-                            ? 'bg-purple-50 text-purple-800'
+                          dayMultiplierMinutes > 0 || dayMultiplierAmount > 0
+                            ? 'bg-purple-50 text-purple-900 border border-purple-200'
                             : 'bg-muted/70 text-muted-foreground'
                         }`}
                       >
-                        Nhân lương ngày lễ: {formatHours(holidayMinutes)} (
-                        {holidayMinutes > 0 && holidayAmount === 0
-                          ? 'Chưa chốt hệ số lễ'
-                          : formatMoney(holidayAmount)}
-                        )
+                        Cộng nhân lương theo ngày: {formatHours(dayMultiplierMinutes)} (+
+                        {formatMoney(dayMultiplierAmount)})
+                      </span>
+                      {dayMultiplierAmount > 0 && (
+                        <span className="rounded-md bg-emerald-100 px-2 py-0.5 font-bold text-emerald-900">
+                          Tổng công trong ca: {formatMoney(inShiftTotalAmount)}
+                        </span>
+                      )}
+                      <span
+                        className={`rounded-md px-2 py-0.5 font-semibold ${
+                          overtimeMinutes > 0 || overtimeAmount > 0
+                            ? 'bg-blue-50 text-blue-800 border border-blue-200'
+                            : 'bg-muted/70 text-muted-foreground'
+                        }`}
+                      >
+                        Làm thêm ngoài ca đã xác nhận (1× thử nghiệm):{' '}
+                        {overtimeMinutes > 0
+                          ? `${overtimeMinutes}p (${formatMoney(overtimeAmount)})`
+                          : `0p (${formatMoney(0)})`}
                       </span>
                       <span
                         className={`rounded-md px-2 py-0.5 font-semibold ${
@@ -3214,7 +3497,9 @@ function PayrollTab({
                             : 'bg-muted/70 text-muted-foreground'
                         }`}
                       >
-                        Chờ duyệt: {formatHours(pendingMinutes)} ({formatMoney(pendingAmountLine)})
+                        Chờ xác nhận (chưa tính lương):{' '}
+                        {pendingMinutes > 0 ? `${pendingMinutes}p` : formatHours(pendingMinutes)} (
+                        {formatMoney(pendingAmountLine)})
                       </span>
                       {adjustmentAmount !== 0 && (
                         <span className="rounded-md bg-muted px-2 py-0.5 font-semibold text-foreground">
@@ -3222,6 +3507,37 @@ function PayrollTab({
                         </span>
                       )}
                     </div>
+                    {dayBreakdown.length > 0 && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px]">
+                        <span className="font-semibold text-muted-foreground">
+                          Chi tiết công theo ngày (giờ VN):
+                        </span>
+                        {dayBreakdown.map((entry) => {
+                          const dmDateLabel = `${entry.work_date.slice(8, 10)}/${entry.work_date.slice(5, 7)}`;
+                          const hoursNum = Math.round((Number(entry.minutes || 0) / 60) * 10) / 10;
+                          const mult = Number(entry.multiplier || 1);
+                          const isMultiplied = mult !== 1;
+                          return (
+                            <span
+                              key={`${p.id}-${entry.work_date}`}
+                              className={`rounded-md border px-2 py-0.5 font-semibold ${
+                                isMultiplied
+                                  ? 'border-amber-200 bg-amber-50/90 text-amber-950'
+                                  : 'border-slate-200 bg-slate-50 text-slate-700'
+                              }`}
+                            >
+                              {dmDateLabel}
+                              {entry.label ? ` (${entry.label})` : ''}: {hoursNum}g ×{' '}
+                              {formatMultiplierVi(mult)} ={' '}
+                              {formatMoney(Number(entry.total_amount || 0))}
+                              {isMultiplied
+                                ? ` (+${formatMoney(Number(entry.extra_amount || 0))})`
+                                : ''}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -3791,6 +4107,7 @@ function CheckinTab({
 }
 
 function SettingsTab({
+  activeUser,
   settings,
   onUpdateSettings,
   staff,
@@ -3800,8 +4117,13 @@ function SettingsTab({
   onAddNewStaff,
   wageHistories,
   onAddWageHistory,
+  dayMultipliers,
+  dayMultiplierHistories,
+  onSaveDayMultipliers,
+  onRemoveDayMultiplier,
   onSaved,
 }: {
+  activeUser: UserProfile;
   onSaveStaffEdit?: (staff: UserProfile) => void;
   onAddNewStaff?: (staff: UserProfile) => void;
   settings: ShopSettingsConfig;
@@ -3810,10 +4132,19 @@ function SettingsTab({
   onUpdateStaff: React.Dispatch<React.SetStateAction<UserProfile[]>>;
   wageHistories: WageHistoryRecord[];
   onAddWageHistory: (wh: WageHistoryRecord) => void;
+  dayMultipliers: DbDayMultiplier[];
+  dayMultiplierHistories: DbDayMultiplierHistory[];
+  onSaveDayMultipliers: (input: {
+    dates: string[];
+    multiplier: number;
+    label?: string;
+    note?: string;
+  }) => Promise<void>;
+  onRemoveDayMultiplier: (input: { workDate: string; note?: string }) => Promise<void>;
   onSaved: (msg: string) => void;
   onResetDemoData?: () => void;
 }) {
-  const [section, setSection] = useState<'salary' | 'rules' | 'history'>(
+  const [section, setSection] = useState<'salary' | 'multipliers' | 'rules' | 'history'>(
     'salary',
   );
   const [editingStaff, setEditingStaff] = useState<UserProfile | null>(null);
@@ -3821,6 +4152,99 @@ function SettingsTab({
   const [bulkStaffModal, setBulkStaffModal] = useState(false);
   const [bulkStaffText, setBulkStaffText] = useState('');
   const [bulkStaffLoading, setBulkStaffLoading] = useState(false);
+
+  const isOwner = activeUser.role === 'owner';
+  const defaultTodayIso = useMemo(() => localDateIso(new Date()), []);
+  const [dmDateMode, setDmDateMode] = useState<'single' | 'range'>('single');
+  const [dmPickDate, setDmPickDate] = useState(defaultTodayIso);
+  const [dmSelectedDates, setDmSelectedDates] = useState<string[]>([]);
+  const [dmRangeStart, setDmRangeStart] = useState(defaultTodayIso);
+  const [dmRangeEnd, setDmRangeEnd] = useState(defaultTodayIso);
+  const [dmMultiplierText, setDmMultiplierText] = useState('2');
+  const [dmLabel, setDmLabel] = useState('');
+  const [dmNote, setDmNote] = useState('');
+  const [dmBusy, setDmBusy] = useState(false);
+  const [dmError, setDmError] = useState('');
+
+  const activeDayMultipliers = useMemo(
+    () =>
+      dayMultipliers
+        .filter((dm) => dm.active !== false && Number(dm.multiplier) !== 1)
+        .sort((a, b) => a.work_date.localeCompare(b.work_date)),
+    [dayMultipliers],
+  );
+
+  const staffNameById = useMemo(
+    () => new Map(staff.map((m) => [m.id, `${m.name} (${m.employeeCode})`])),
+    [staff],
+  );
+
+  const previewTargetDates = useMemo(() => {
+    if (dmDateMode === 'single') {
+      if (dmSelectedDates.length > 0) return dmSelectedDates;
+      return dmPickDate ? [dmPickDate] : [];
+    }
+    if (!dmRangeStart || !dmRangeEnd || dmRangeEnd < dmRangeStart) return [];
+    const out: string[] = [];
+    const cur = new Date(`${dmRangeStart}T12:00:00Z`);
+    const end = new Date(`${dmRangeEnd}T12:00:00Z`);
+    while (cur <= end && out.length < 62) {
+      out.push(cur.toISOString().slice(0, 10));
+      cur.setUTCDate(cur.getUTCDate() + 1);
+    }
+    return out;
+  }, [dmDateMode, dmSelectedDates, dmPickDate, dmRangeStart, dmRangeEnd]);
+
+  const handleAddSingleDmDate = () => {
+    setDmError('');
+    if (!dmPickDate) return;
+    setDmSelectedDates((prev) =>
+      prev.includes(dmPickDate) ? prev : [...prev, dmPickDate].sort(),
+    );
+  };
+
+  const handleSaveDmSubmit = async (e: React.SyntheticEvent) => {
+    e.preventDefault();
+    if (!isOwner) return;
+    setDmError('');
+    if (previewTargetDates.length === 0) {
+      setDmError('Vui lòng chọn ít nhất 1 ngày hợp lệ (hoặc Từ ngày <= Đến ngày).');
+      return;
+    }
+    const normalizedNum = Number(dmMultiplierText.trim().replace(',', '.'));
+    if (!Number.isFinite(normalizedNum) || normalizedNum < 1 || normalizedNum > 10) {
+      setDmError('Hệ số phải nằm trong khoảng từ 1 đến 10 (ví dụ: 1,5 hoặc 2).');
+      return;
+    }
+    setDmBusy(true);
+    try {
+      await onSaveDayMultipliers({
+        dates: previewTargetDates,
+        multiplier: Math.round(normalizedNum * 100) / 100,
+        label: dmLabel.trim() || undefined,
+        note: dmNote.trim() || undefined,
+      });
+      setDmSelectedDates([]);
+      setDmNote('');
+    } catch (err: unknown) {
+      setDmError(formatBusinessError(err, 'Không thể lưu hệ số ngày'));
+    } finally {
+      setDmBusy(false);
+    }
+  };
+
+  const handleRemoveDm = async (workDate: string) => {
+    if (!isOwner) return;
+    setDmError('');
+    setDmBusy(true);
+    try {
+      await onRemoveDayMultiplier({ workDate });
+    } catch (err: unknown) {
+      setDmError(formatBusinessError(err, 'Không thể đưa ngày về hệ số 1×'));
+    } finally {
+      setDmBusy(false);
+    }
+  };
 
   const [newName, setNewName] = useState('');
   const [newCode, setNewCode] = useState('');
@@ -3955,7 +4379,7 @@ function SettingsTab({
 
   return (
     <>
-      <div className="mb-5 flex gap-2">
+      <div className="mb-5 flex flex-wrap gap-2">
         <button
           type="button"
           onClick={() => setSection('salary')}
@@ -3969,6 +4393,17 @@ function SettingsTab({
         </button>
         <button
           type="button"
+          onClick={() => setSection('multipliers')}
+          className={`rounded-xl px-4 py-2 text-xs font-bold transition ${
+            section === 'multipliers'
+              ? 'bg-primary text-primary-foreground shadow-xs'
+              : 'border bg-card text-muted-foreground hover:bg-muted'
+          }`}
+        >
+          Nhân lương theo ngày
+        </button>
+        <button
+          type="button"
           onClick={() => setSection('rules')}
           className={`rounded-xl px-4 py-2 text-xs font-bold transition ${
             section === 'rules'
@@ -3976,7 +4411,7 @@ function SettingsTab({
               : 'border bg-card text-muted-foreground hover:bg-muted'
           }`}
         >
-          Quy tắc chấm công & GPS
+          Quy tắc chấm công &amp; GPS
         </button>
         <button
           type="button"
@@ -4075,6 +4510,319 @@ function SettingsTab({
             ))}
           </div>
         </>
+      )}
+
+      {section === 'multipliers' && (
+        <div className="space-y-4">
+          {!isOwner && (
+            <div className="rounded-2xl border border-amber-200 bg-amber-50/90 px-4 py-3 text-xs text-amber-950">
+              <p className="font-bold">Chế độ chỉ xem (không phải Chủ tiệm)</p>
+              <p className="mt-0.5 text-amber-900">
+                Tài khoản hiện tại ({activeUser.role.toUpperCase()}) chỉ xem được danh sách ngày và lịch sử. Chỉ Chủ tiệm (Owner) mới được thêm, sửa hoặc đưa hệ số ngày về 1×.
+              </p>
+            </div>
+          )}
+
+          {isOwner && (
+            <form
+              onSubmit={(e) => void handleSaveDmSubmit(e)}
+              className="rounded-[24px] border bg-card p-4 sm:p-5 shadow-2xs space-y-4"
+            >
+              <div>
+                <p className="eyebrow">Áp dụng cho giờ công trong ca · Chỉ Chủ tiệm</p>
+                <h3 className="mt-1 text-base font-bold text-foreground">
+                  Cài đặt hệ số nhân lương theo ngày
+                </h3>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Ngày không cài tính <strong>1×</strong>. Cài đặt lên ngày đã có sẽ{' '}
+                  <strong>ghi đè (không nhân chồng)</strong>. Ca qua nửa đêm tự tách phần giờ theo từng ngày Việt Nam (UTC+7). Không tính lại kỳ lương đã khóa.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDmDateMode('single');
+                    setDmError('');
+                  }}
+                  className={`rounded-xl px-3.5 py-2 text-xs font-bold transition ${
+                    dmDateMode === 'single'
+                      ? 'bg-emerald-700 text-white'
+                      : 'border bg-background text-muted-foreground hover:bg-muted'
+                  }`}
+                >
+                  Chọn 1 hoặc nhiều ngày lẻ
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDmDateMode('range');
+                    setDmError('');
+                  }}
+                  className={`rounded-xl px-3.5 py-2 text-xs font-bold transition ${
+                    dmDateMode === 'range'
+                      ? 'bg-emerald-700 text-white'
+                      : 'border bg-background text-muted-foreground hover:bg-muted'
+                  }`}
+                >
+                  Chọn khoảng ngày (Từ → Đến)
+                </button>
+              </div>
+
+              {dmDateMode === 'single' ? (
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-end gap-2">
+                    <label className="block flex-1 min-w-[180px] text-xs font-bold text-foreground">
+                      <span>Chọn ngày áp dụng:</span>
+                      <input
+                        type="date"
+                        value={dmPickDate}
+                        onChange={(e) => setDmPickDate(e.target.value)}
+                        className="mt-1 h-10 w-full rounded-xl border bg-background px-3 text-xs font-semibold outline-none focus:ring-2 focus:ring-primary/25"
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handleAddSingleDmDate}
+                      className="flex h-10 items-center gap-1 rounded-xl border bg-background px-3.5 text-xs font-bold hover:bg-muted transition"
+                    >
+                      <Plus className="size-3.5" />
+                      Thêm vào danh sách
+                    </button>
+                  </div>
+
+                  {dmSelectedDates.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {dmSelectedDates.map((d) => (
+                        <span
+                          key={d}
+                          className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-900"
+                        >
+                          {d.slice(8, 10)}/{d.slice(5, 7)}/{d.slice(0, 4)}
+                          <button
+                            type="button"
+                            aria-label={`Bỏ ngày ${d}`}
+                            onClick={() =>
+                              setDmSelectedDates((prev) => prev.filter((item) => item !== d))
+                            }
+                            className="rounded-full p-0.5 hover:bg-emerald-200/70"
+                          >
+                            <X className="size-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="block text-xs font-bold text-foreground">
+                    <span>Từ ngày:</span>
+                    <input
+                      type="date"
+                      value={dmRangeStart}
+                      onChange={(e) => setDmRangeStart(e.target.value)}
+                      className="mt-1 h-10 w-full rounded-xl border bg-background px-3 text-xs font-semibold outline-none focus:ring-2 focus:ring-primary/25"
+                    />
+                  </label>
+                  <label className="block text-xs font-bold text-foreground">
+                    <span>Đến ngày:</span>
+                    <input
+                      type="date"
+                      value={dmRangeEnd}
+                      onChange={(e) => setDmRangeEnd(e.target.value)}
+                      className="mt-1 h-10 w-full rounded-xl border bg-background px-3 text-xs font-semibold outline-none focus:ring-2 focus:ring-primary/25"
+                    />
+                  </label>
+                </div>
+              )}
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-bold text-foreground">
+                    <span>Hệ số nhân (ví dụ 1,5 hoặc 2):</span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={dmMultiplierText}
+                      onChange={(e) => setDmMultiplierText(e.target.value)}
+                      placeholder="1,5 hoặc 2"
+                      className="mt-1 h-10 w-full rounded-xl border bg-background px-3 text-xs font-bold outline-none focus:ring-2 focus:ring-primary/25"
+                    />
+                  </label>
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    {['1,5', '2', '3'].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setDmMultiplierText(preset)}
+                        className="rounded-lg border bg-muted/50 px-2.5 py-1 text-[11px] font-bold hover:bg-muted"
+                      >
+                        {preset}×
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="block text-xs font-bold text-foreground">
+                  <span>Tên / lý do (tùy chọn):</span>
+                  <input
+                    type="text"
+                    value={dmLabel}
+                    onChange={(e) => setDmLabel(e.target.value)}
+                    placeholder="VD: Ngày đặc biệt 2×, Cuối tuần, Lễ 2/9"
+                    className="mt-1 h-10 w-full rounded-xl border bg-background px-3 text-xs font-normal outline-none focus:ring-2 focus:ring-primary/25"
+                  />
+                </label>
+              </div>
+
+              {dmError && (
+                <p className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-800">
+                  {dmError}
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <p className="text-[11px] text-muted-foreground">
+                  {previewTargetDates.length > 0
+                    ? `Sẽ áp dụng cho ${previewTargetDates.length} ngày: ${previewTargetDates
+                        .slice(0, 4)
+                        .map((d) => `${d.slice(8, 10)}/${d.slice(5, 7)}`)
+                        .join(', ')}${previewTargetDates.length > 4 ? '…' : ''}`
+                    : 'Chưa chọn ngày hợp lệ.'}
+                </p>
+                <button
+                  type="submit"
+                  disabled={dmBusy || previewTargetDates.length === 0}
+                  className="flex items-center gap-1.5 rounded-xl bg-primary px-4 py-2.5 text-xs font-bold text-primary-foreground shadow-xs hover:opacity-95 disabled:opacity-50 transition"
+                >
+                  <Save className="size-3.5" />
+                  {dmBusy ? 'Đang lưu...' : 'Lưu hệ số ngày'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          <section className="overflow-hidden rounded-[24px] border bg-card shadow-2xs">
+            <div className="border-b px-5 py-4">
+              <h3 className="text-sm font-bold text-foreground">
+                Các ngày đang bật hệ số nhân ({activeDayMultipliers.length})
+              </h3>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                Tự động áp dụng cho cả ca đã xếp trước và ca mới xếp trong ngày được chọn.
+              </p>
+            </div>
+            {activeDayMultipliers.length === 0 ? (
+              <p className="p-5 text-xs text-muted-foreground">
+                Chưa có ngày nào bật hệ số khác 1×. Tất cả ngày đang tính theo mức chuẩn 1×.
+              </p>
+            ) : (
+              <div>
+                {activeDayMultipliers.map((dm, idx) => (
+                  <div
+                    key={dm.work_date}
+                    className={`flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 ${
+                      idx ? 'border-t' : ''
+                    }`}
+                  >
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-sm text-foreground">
+                          {dm.work_date.slice(8, 10)}/{dm.work_date.slice(5, 7)}/{dm.work_date.slice(0, 4)}
+                        </span>
+                        <span className="rounded-full border border-amber-300 bg-amber-100 px-2.5 py-0.5 text-xs font-bold text-amber-900">
+                          {formatMultiplierVi(Number(dm.multiplier))}
+                        </span>
+                        {dm.label && (
+                          <span className="text-xs font-semibold text-muted-foreground">
+                            · {dm.label}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-muted-foreground">
+                        Ngày ISO: {dm.work_date} · Cập nhật: {formatDateTimeVi(dm.updated_at)}
+                      </p>
+                    </div>
+                    {isOwner && (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDmDateMode('single');
+                            setDmSelectedDates([]);
+                            setDmPickDate(dm.work_date);
+                            setDmMultiplierText(String(dm.multiplier).replace('.', ','));
+                            setDmLabel(dm.label || '');
+                            setDmError('');
+                          }}
+                          className="rounded-xl border bg-background px-3 py-1.5 text-xs font-bold hover:bg-muted transition"
+                        >
+                          Sửa
+                        </button>
+                        <button
+                          type="button"
+                          disabled={dmBusy}
+                          onClick={() => void handleRemoveDm(dm.work_date)}
+                          className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-800 hover:bg-rose-100 disabled:opacity-50 transition"
+                        >
+                          Đưa về 1×
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="overflow-hidden rounded-[24px] border bg-card shadow-2xs">
+            <div className="border-b px-5 py-4">
+              <h3 className="text-sm font-bold text-foreground">
+                Lịch sử thay đổi hệ số ngày ({dayMultiplierHistories.length})
+              </h3>
+            </div>
+            {dayMultiplierHistories.length === 0 ? (
+              <p className="p-5 text-xs text-muted-foreground">
+                Chưa có lịch sử thay đổi hệ số theo ngày.
+              </p>
+            ) : (
+              <div>
+                {dayMultiplierHistories.slice(0, 20).map((h, idx) => (
+                  <div
+                    key={h.id}
+                    className={`flex flex-wrap items-center justify-between gap-2 px-5 py-3 text-xs ${
+                      idx ? 'border-t' : ''
+                    }`}
+                  >
+                    <div>
+                      <p className="font-bold text-foreground">
+                        {h.work_date.slice(8, 10)}/{h.work_date.slice(5, 7)}/{h.work_date.slice(0, 4)} ·{' '}
+                        <span className="text-primary">
+                          {h.action === 'set'
+                            ? 'Cài mới'
+                            : h.action === 'update'
+                              ? 'Cập nhật'
+                              : 'Đưa về 1×'}
+                        </span>
+                        : {h.old_multiplier != null ? formatMultiplierVi(Number(h.old_multiplier)) : '1×'} →{' '}
+                        {h.new_multiplier != null ? formatMultiplierVi(Number(h.new_multiplier)) : '1×'}
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-muted-foreground">
+                        {(h.new_label || h.old_label) ? `${h.new_label || h.old_label} · ` : ''}
+                        Người đổi:{' '}
+                        {h.changed_by ? staffNameById.get(h.changed_by) || 'Chủ tiệm' : 'Chủ tiệm'}
+                      </p>
+                    </div>
+                    <span className="text-[11px] font-semibold text-muted-foreground">
+                      {formatDateTimeVi(h.changed_at)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
       )}
 
       {section === 'rules' && (

@@ -6,7 +6,9 @@ import {
   distanceMeters,
   evaluateShift,
   formatExtraAfterShiftWarning,
+  formatMultiplierVi,
   isDuplicatePunch,
+  splitShiftByVnDate,
   type PayrollPeriodSnapshot,
 } from '../lib/time-engine';
 
@@ -382,6 +384,39 @@ describe('MEEHOA TIME V1 - Comprehensive Time Engine Suite', () => {
           snapshot.employeeSnapshots[0].adjustmentAmount,
       );
       expect(snapshot.totalGross).toBe(2600000);
+    });
+
+    it('24. Day multiplier formatting & Vietnam date overnight shift splitting (including exact midnight)', () => {
+      expect(formatMultiplierVi(2)).toBe('2×');
+      expect(formatMultiplierVi(1.5)).toBe('1,5×');
+
+      const singleDay = splitShiftByVnDate(
+        '2026-12-11T08:00:00+07:00',
+        '2026-12-11T12:00:00+07:00',
+        240,
+      );
+      expect(singleDay).toEqual([
+        { workDate: '2026-12-11', dateLabel: '11/12', minutes: 240 },
+      ]);
+
+      const overnight = splitShiftByVnDate(
+        '2026-12-10T22:00:00+07:00',
+        '2026-12-11T02:00:00+07:00',
+        240,
+      );
+      expect(overnight).toEqual([
+        { workDate: '2026-12-10', dateLabel: '10/12', minutes: 120 },
+        { workDate: '2026-12-11', dateLabel: '11/12', minutes: 120 },
+      ]);
+
+      const exactMidnightEnd = splitShiftByVnDate(
+        '2026-12-10T20:00:00+07:00',
+        '2026-12-11T00:00:00+07:00',
+        240,
+      );
+      expect(exactMidnightEnd).toEqual([
+        { workDate: '2026-12-10', dateLabel: '10/12', minutes: 240 },
+      ]);
     });
   });
 });

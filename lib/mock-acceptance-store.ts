@@ -1,8 +1,11 @@
 import { formatActualPunchSummary } from './data-service';
-import { distanceMeters } from './time-engine';
+import { distanceMeters, splitShiftByVnDate } from './time-engine';
 import type {
   ApprovalItemData,
+  DayMultiplierBreakdownEntry,
   DbAttendanceEvent,
+  DbDayMultiplier,
+  DbDayMultiplierHistory,
   DbLocation,
   DbPayrollLine,
   DbPayrollPeriod,
@@ -99,6 +102,8 @@ export interface MockState {
   shiftSwapRequests: ShiftSwapRequestData[];
   payrollPeriods: DbPayrollPeriod[];
   payrollLines: DbPayrollLine[];
+  dayMultipliers: DbDayMultiplier[];
+  dayMultiplierHistories: DbDayMultiplierHistory[];
   wageHistories: DbWageHistoryRow[];
   auditLogs: Array<{ action: string; entityType: string; entityId: string; at: string }>;
   currentUserId: string | null;
@@ -355,6 +360,8 @@ function createInitialMockState(referenceNowMs = Date.now()): MockState {
     shiftSwapRequests: [],
     payrollPeriods: [],
     payrollLines: [],
+    dayMultipliers: [],
+    dayMultiplierHistories: [],
     wageHistories: [],
     auditLogs: [],
     currentUserId: null,
@@ -371,7 +378,13 @@ function loadInitialMockState(): MockState {
       const raw = window.sessionStorage.getItem(MOCK_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<MockState>;
-        return { ...createInitialMockState(), ...parsed, shiftSwapRequests: parsed.shiftSwapRequests ?? [] };
+        return {
+          ...createInitialMockState(),
+          ...parsed,
+          shiftSwapRequests: parsed.shiftSwapRequests ?? [],
+          dayMultipliers: parsed.dayMultipliers ?? [],
+          dayMultiplierHistories: parsed.dayMultiplierHistories ?? [],
+        };
       }
     } catch {
       // ignore invalid stored state
@@ -404,6 +417,8 @@ export function resetMockState(options?: { emptyOperational?: boolean; nowMs?: n
     state.shiftSwapRequests = [];
     state.payrollPeriods = [];
     state.payrollLines = [];
+    state.dayMultipliers = [];
+    state.dayMultiplierHistories = [];
   }
   state.nowOverrideMs = options?.nowMs ?? null;
   persistMockState();
@@ -1901,11 +1916,72 @@ export function mockRefreshPayrollPeriod(periodId?: string | null): DbPayrollPer
     const monthlySalary = Number(p.monthly_salary || 0);
     const equivRate = p.payroll_type === 'hourly' ? hourlyRate : monthlySalary / stdHours;
 
-    const regularAmount =
+    const regularAmount1x =
       p.payroll_type === 'hourly'
         ? Math.round((regularMins / 60) * hourlyRate)
         : Math.round(Math.min(1, regularMins / stdMinutes) * monthlySalary);
-    const overtimeAmount = Math.round((overtimeMins / 60) * equivRate * 1.5);
+
+    // Split in-shift regular minutes across Vietnam calendar dates & aggregate multipliers (no stacking)
+    const segMap = new Map<
+      string,
+      { work_date: string; minutes: number; multiplier: number; label: string | null }
+    >();
+    for (const s of empShifts) {
+      if ((s.regular_minutes || 0) <= 0) continue;
+      const segments = splitShiftByVnDate(
+        s.starts_at,
+        s.ends_at,
+        s.regular_minutes || 0,
+        s.payable_start,
+        s.payable_end,
+      );
+      for (const seg of segments) {
+        const rule = state.dayMultipliers.find(
+          (dm) => dm.active && dm.work_date === seg.workDate,
+        );
+        const mult = rule ? Number(rule.multiplier) : 1;
+        const label = rule ? rule.label : null;
+        const prevSeg = segMap.get(seg.workDate);
+        if (prevSeg) {
+          prevSeg.minutes += seg.minutes;
+        } else {
+          segMap.set(seg.workDate, {
+            work_date: seg.workDate,
+            minutes: seg.minutes,
+            multiplier: mult,
+            label,
+          });
+        }
+      }
+    }
+
+    const breakdown: DayMultiplierBreakdownEntry[] = Array.from(segMap.values())
+      .sort((a, b) => a.work_date.localeCompare(b.work_date))
+      .map((entry) => {
+        const basePart = Math.round((entry.minutes / 60) * equivRate);
+        const extraPart = Math.round((entry.minutes / 60) * equivRate * (entry.multiplier - 1));
+        return {
+          work_date: entry.work_date,
+          minutes: entry.minutes,
+          multiplier: entry.multiplier,
+          label: entry.label,
+          base_amount: basePart,
+          extra_amount: extraPart,
+          total_amount: Math.round((entry.minutes / 60) * equivRate * entry.multiplier),
+        };
+      });
+
+    const dayMultiplierMinutes = breakdown
+      .filter((b) => b.multiplier !== 1)
+      .reduce((acc, b) => acc + b.minutes, 0);
+    const rawDayMultiplierExtra = Array.from(segMap.values()).reduce(
+      (acc, entry) => acc + (entry.minutes / 60) * equivRate * (entry.multiplier - 1),
+      0,
+    );
+    const dayMultiplierAmount = Math.round(rawDayMultiplierExtra);
+
+    // Trial confirmed extra-time formula: exact minutes x converted hourly rate (1x, no day/OT multiplier, no rounding down)
+    const overtimeAmount = Math.round((overtimeMins / 60) * equivRate);
     const pendingAmount = Math.round((pendingMins / 60) * equivRate);
 
     const existingIdx = state.payrollLines.findIndex(
@@ -1913,7 +1989,7 @@ export function mockRefreshPayrollPeriod(periodId?: string | null): DbPayrollPer
     );
     const adjustmentAmount =
       existingIdx >= 0 ? Number(state.payrollLines[existingIdx].adjustment_amount || 0) : 0;
-    const baseAmount = regularAmount + overtimeAmount;
+    const baseAmount = regularAmount1x + dayMultiplierAmount + overtimeAmount;
     const line: DbPayrollLine = {
       id: existingIdx >= 0 ? state.payrollLines[existingIdx].id : uid('pl'),
       period_id: period.id,
@@ -1922,10 +1998,13 @@ export function mockRefreshPayrollPeriod(periodId?: string | null): DbPayrollPer
       regular_minutes: regularMins,
       overtime_minutes: overtimeMins,
       holiday_minutes: holidayMins,
+      day_multiplier_minutes: dayMultiplierMinutes,
       pending_minutes: pendingMins,
       base_amount: baseAmount,
       overtime_amount: overtimeAmount,
-      holiday_amount: 0,
+      holiday_amount: dayMultiplierAmount,
+      day_multiplier_amount: dayMultiplierAmount,
+      day_multiplier_breakdown: breakdown,
       adjustment_amount: adjustmentAmount,
       pending_amount: pendingAmount,
       gross_amount: baseAmount + adjustmentAmount,
@@ -1992,6 +2071,191 @@ export function mockLockPayroll(periodId: string): DbPayrollPeriod {
   return period;
 }
 
+export function mockFetchDayMultipliers(): DbDayMultiplier[] {
+  if (!currentActor()) return [];
+  return state.dayMultipliers
+    .filter((dm) => dm.active)
+    .sort((a, b) => a.work_date.localeCompare(b.work_date));
+}
+
+export function mockFetchDayMultiplierHistories(): DbDayMultiplierHistory[] {
+  const actor = currentActor();
+  if (!actor || !isManagerRole(actor.role)) return [];
+  return [...state.dayMultiplierHistories].sort((a, b) =>
+    b.changed_at.localeCompare(a.changed_at),
+  );
+}
+
+export function mockUpsertDayMultipliers(input: {
+  dates: string[];
+  multiplier: number;
+  label?: string;
+  note?: string;
+}): DbDayMultiplier[] {
+  const actor = requireActor();
+  if (actor.role !== 'owner') {
+    throw new Error('OWNER_REQUIRED_FOR_DAY_MULTIPLIER');
+  }
+  const uniqueDates = Array.from(new Set(input.dates.filter(Boolean))).sort();
+  if (uniqueDates.length === 0) throw new Error('DAY_MULTIPLIER_DATES_REQUIRED');
+  if (!Number.isFinite(input.multiplier) || input.multiplier <= 0 || input.multiplier > 10) {
+    throw new Error('INVALID_DAY_MULTIPLIER');
+  }
+
+  const roundedMult = Math.round(input.multiplier * 100) / 100;
+  const cleanLabel = input.label?.trim() || null;
+  const cleanNote = input.note?.trim() || null;
+  const savedRows: DbDayMultiplier[] = [];
+  const nowStr = nowIso();
+
+  for (const workDate of uniqueDates) {
+    const locked = state.payrollPeriods.some(
+      (p) =>
+        (p.status === 'locked' || p.status === 'paid') &&
+        workDate >= p.starts_on &&
+        workDate <= p.ends_on,
+    );
+    if (locked) throw new Error('PAYROLL_PERIOD_LOCKED');
+
+    const existing = state.dayMultipliers.find((d) => d.work_date === workDate);
+    const oldMult = existing && existing.active ? existing.multiplier : 1;
+    const oldLabel = existing && existing.active ? existing.label : null;
+
+    if (roundedMult === 1) {
+      if (existing && existing.active) {
+        existing.active = false;
+        existing.multiplier = 1;
+        existing.label = null;
+        existing.updated_by = actor.id;
+        existing.updated_at = nowStr;
+        state.dayMultiplierHistories.push({
+          id: uid('dmh'),
+          organization_id: state.organizationId,
+          work_date: workDate,
+          action: 'remove',
+          old_multiplier: oldMult,
+          new_multiplier: 1,
+          old_label: oldLabel,
+          new_label: null,
+          note: cleanNote || 'Đưa hệ số ngày về mặc định 1×',
+          changed_by: actor.id,
+          changed_at: nowStr,
+        });
+      }
+      continue;
+    }
+
+    const action: 'set' | 'update' = existing && existing.active ? 'update' : 'set';
+    if (existing) {
+      existing.multiplier = roundedMult;
+      existing.label = cleanLabel;
+      existing.active = true;
+      existing.updated_by = actor.id;
+      existing.updated_at = nowStr;
+      savedRows.push(existing);
+    } else {
+      const row: DbDayMultiplier = {
+        id: uid('dm'),
+        organization_id: state.organizationId,
+        work_date: workDate,
+        multiplier: roundedMult,
+        label: cleanLabel,
+        active: true,
+        updated_by: actor.id,
+        created_at: nowStr,
+        updated_at: nowStr,
+      };
+      state.dayMultipliers.push(row);
+      savedRows.push(row);
+    }
+
+    state.dayMultiplierHistories.push({
+      id: uid('dmh'),
+      organization_id: state.organizationId,
+      work_date: workDate,
+      action,
+      old_multiplier: oldMult,
+      new_multiplier: roundedMult,
+      old_label: oldLabel,
+      new_label: cleanLabel,
+      note:
+        cleanNote ||
+        (action === 'set'
+          ? 'Cài hệ số nhân lương theo ngày'
+          : 'Cập nhật hệ số nhân lương theo ngày'),
+      changed_by: actor.id,
+      changed_at: nowStr,
+    });
+  }
+
+  for (const period of state.payrollPeriods) {
+    if (
+      (period.status === 'draft' || period.status === 'review') &&
+      uniqueDates.some((d) => d >= period.starts_on && d <= period.ends_on)
+    ) {
+      mockRefreshPayrollPeriod(period.id);
+    }
+  }
+
+  return savedRows;
+}
+
+export function mockRemoveDayMultiplier(input: {
+  workDate: string;
+  note?: string;
+}): boolean {
+  const actor = requireActor();
+  if (actor.role !== 'owner') {
+    throw new Error('OWNER_REQUIRED_FOR_DAY_MULTIPLIER');
+  }
+  const locked = state.payrollPeriods.some(
+    (p) =>
+      (p.status === 'locked' || p.status === 'paid') &&
+      input.workDate >= p.starts_on &&
+      input.workDate <= p.ends_on,
+  );
+  if (locked) throw new Error('PAYROLL_PERIOD_LOCKED');
+
+  const existing = state.dayMultipliers.find(
+    (d) => d.work_date === input.workDate && d.active,
+  );
+  if (!existing) return false;
+
+  const nowStr = nowIso();
+  const oldMult = existing.multiplier;
+  const oldLabel = existing.label;
+  existing.active = false;
+  existing.multiplier = 1;
+  existing.label = null;
+  existing.updated_by = actor.id;
+  existing.updated_at = nowStr;
+
+  state.dayMultiplierHistories.push({
+    id: uid('dmh'),
+    organization_id: state.organizationId,
+    work_date: input.workDate,
+    action: 'remove',
+    old_multiplier: oldMult,
+    new_multiplier: 1,
+    old_label: oldLabel,
+    new_label: null,
+    note: input.note?.trim() || 'Gỡ hệ số ngày, đưa về mặc định 1×',
+    changed_by: actor.id,
+    changed_at: nowStr,
+  });
+
+  for (const period of state.payrollPeriods) {
+    if (
+      (period.status === 'draft' || period.status === 'review') &&
+      input.workDate >= period.starts_on &&
+      input.workDate <= period.ends_on
+    ) {
+      mockRefreshPayrollPeriod(period.id);
+    }
+  }
+  return true;
+}
+
 export interface MockAcceptanceAdapter {
   getSession: typeof mockGetSession;
   signIn: (loginId: string, pass: string) => ReturnType<typeof mockSignIn>;
@@ -2034,6 +2298,10 @@ export interface MockAcceptanceAdapter {
   fetchCurrentPayrollPeriod: typeof mockFetchCurrentPayrollPeriod;
   fetchPayrollLines: typeof mockFetchPayrollLines;
   lockPayroll: (periodId: string) => DbPayrollPeriod;
+  fetchDayMultipliers: typeof mockFetchDayMultipliers;
+  fetchDayMultiplierHistories: typeof mockFetchDayMultiplierHistories;
+  upsertDayMultipliers: typeof mockUpsertDayMultipliers;
+  removeDayMultiplier: typeof mockRemoveDayMultiplier;
 }
 
 export function createMockAdapter(): MockAcceptanceAdapter {
@@ -2145,6 +2413,18 @@ export function createMockAdapter(): MockAcceptanceAdapter {
     fetchPayrollLines: (periodId) => mockFetchPayrollLines(periodId),
     lockPayroll: (periodId) => {
       const res = mockLockPayroll(periodId);
+      persistMockState();
+      return res;
+    },
+    fetchDayMultipliers: () => mockFetchDayMultipliers(),
+    fetchDayMultiplierHistories: () => mockFetchDayMultiplierHistories(),
+    upsertDayMultipliers: (input) => {
+      const res = mockUpsertDayMultipliers(input);
+      persistMockState();
+      return res;
+    },
+    removeDayMultiplier: (input) => {
+      const res = mockRemoveDayMultiplier(input);
       persistMockState();
       return res;
     },

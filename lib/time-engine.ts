@@ -384,6 +384,109 @@ export function calculatePayroll(args: {
   };
 }
 
+export type ShiftDateSegment = {
+  workDate: string; // YYYY-MM-DD in Asia/Ho_Chi_Minh
+  dateLabel: string; // DD/MM
+  minutes: number;
+};
+
+const VN_OFFSET_MS = 7 * 3600 * 1000;
+const DAY_MS = 24 * 3600 * 1000;
+
+function toVnDateKey(utcMs: number): string {
+  return new Date(utcMs + VN_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+function nextVnDateKey(dateKey: string): string {
+  const middayMs = Date.parse(`${dateKey}T12:00:00+07:00`);
+  return toVnDateKey(middayMs + DAY_MS);
+}
+
+export function formatMultiplierVi(multiplier: number): string {
+  const rounded = Math.round(multiplier * 100) / 100;
+  const text = String(rounded).replace('.', ',');
+  return `${text}×`;
+}
+
+/**
+ * Splits a shift's in-shift minutes by Vietnam (UTC+7) calendar date.
+ * Properly handles overnight shifts crossing midnight and preserves total minutes.
+ */
+export function splitShiftByVnDate(
+  startsAt: string,
+  endsAt: string,
+  regularMinutes?: number | null,
+  payableStart?: string | null,
+  payableEnd?: string | null,
+): ShiftDateSegment[] {
+  const sMs = Date.parse(startsAt);
+  const eMs = Date.parse(endsAt);
+  if (Number.isNaN(sMs) || Number.isNaN(eMs) || eMs <= sMs) return [];
+
+  let effStart = sMs;
+  let effEnd = eMs;
+  if (payableStart && payableEnd) {
+    const ps = Date.parse(payableStart);
+    const pe = Date.parse(payableEnd);
+    if (!Number.isNaN(ps) && !Number.isNaN(pe) && pe > ps) {
+      effStart = Math.max(ps, sMs);
+      effEnd = Math.min(pe, eMs);
+    }
+  }
+  if (effEnd <= effStart) {
+    effStart = sMs;
+    effEnd = eMs;
+  }
+
+  const startKey = toVnDateKey(effStart);
+  const endKey = toVnDateKey(effEnd - 1);
+  const rawSegments: ShiftDateSegment[] = [];
+
+  let curKey = startKey;
+  let guard = 0;
+  while (curKey <= endKey && guard < 14) {
+    const dayStart = Date.parse(`${curKey}T00:00:00+07:00`);
+    const dayEnd = dayStart + DAY_MS;
+    const mins = Math.max(
+      0,
+      Math.round((Math.min(effEnd, dayEnd) - Math.max(effStart, dayStart)) / 60000),
+    );
+    if (mins > 0) {
+      rawSegments.push({
+        workDate: curKey,
+        dateLabel: `${curKey.slice(8, 10)}/${curKey.slice(5, 7)}`,
+        minutes: mins,
+      });
+    }
+    curKey = nextVnDateKey(curKey);
+    guard += 1;
+  }
+
+  if (regularMinutes === undefined || regularMinutes === null) {
+    return rawSegments;
+  }
+  const targetMins = Math.max(0, Math.round(regularMinutes));
+  if (targetMins === 0 || rawSegments.length === 0) return [];
+  if (rawSegments.length === 1) {
+    return [{ ...rawSegments[0], minutes: targetMins }];
+  }
+
+  const rawSum = rawSegments.reduce((acc, seg) => acc + seg.minutes, 0);
+  if (rawSum === targetMins || rawSum <= 0) {
+    return rawSegments;
+  }
+
+  let assigned = 0;
+  return rawSegments.map((seg, idx) => {
+    if (idx === rawSegments.length - 1) {
+      return { ...seg, minutes: Math.max(0, targetMins - assigned) };
+    }
+    const alloc = Math.floor((targetMins * seg.minutes) / rawSum);
+    assigned += alloc;
+    return { ...seg, minutes: alloc };
+  });
+}
+
 /**
  * Snapshot & Lock model for finalized payroll periods
  */

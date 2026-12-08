@@ -3,6 +3,8 @@ import {
   cancelShiftSwap,
   fetchAttendanceForShift,
   fetchAttendanceShift,
+  fetchDayMultiplierHistories,
+  fetchDayMultipliers,
   fetchMyExceptions,
   fetchMyShiftSwaps,
   fetchPayrollLines,
@@ -12,9 +14,11 @@ import {
   fetchStaffProfiles,
   fetchSwappableShifts,
   lockPayroll,
+  provisionStaff,
   recordAttendance,
   refreshPayrollPeriod,
   registerMockAdapter,
+  removeDayMultiplier,
   requestShiftSwap,
   respondShiftSwap,
   reviewApproval,
@@ -24,6 +28,7 @@ import {
   submitExplanation,
   submitOvertimeRequest,
   updateStaffProfile,
+  upsertDayMultipliers,
 } from '../lib/data-service';
 import { formatExtraAfterShiftWarning } from '../lib/time-engine';
 import {
@@ -317,11 +322,11 @@ describe('MEEHOA TIME Recovery - Mock Acceptance Suite (TC01-TC08)', () => {
     await refreshPayrollPeriod(period!.id);
     lines = await fetchPayrollLines(period!.id);
     nv1 = lines.find((l) => l.employee_id === MOCK_EMP1_ID)!;
-    // 8h * 25,000 = 200,000đ + 1.5h * 25,000 * 1.5 = 56,250đ => 256,250đ
+    // 8h * 25,000 = 200,000đ + 90m exact * 25,000/h (1x trial) = 37,500đ => 237,500đ
     expect(nv1.overtime_minutes).toBe(90);
     expect(nv1.pending_minutes).toBe(0);
-    expect(nv1.overtime_amount).toBe(56250);
-    expect(nv1.gross_amount).toBe(256250);
+    expect(nv1.overtime_amount).toBe(37500);
+    expect(nv1.gross_amount).toBe(237500);
     expect(nv1.confidence).toBe('ready');
   });
 
@@ -520,7 +525,7 @@ describe('MEEHOA TIME Recovery - Mock Acceptance Suite (TC01-TC08)', () => {
     }
 
     // NV02 monthly (7,800,000đ / 208h = 37,500đ/h): 13 days * 8h = 104h regular (6,240m = 50%) + 2h approved OT (120m)
-    // Hand calc: 3,900,000 + (2 * 37,500 * 1.5 = 112,500) = 4,012,500đ
+    // Hand calc (1x trial OT): 3,900,000 + (2 * 37,500 = 75,000) = 3,975,000đ
     state.shifts.push({
       id: 's-nv2-reconcile',
       organization_id: state.organizationId,
@@ -580,16 +585,16 @@ describe('MEEHOA TIME Recovery - Mock Acceptance Suite (TC01-TC08)', () => {
     const lines = await fetchPayrollLines(period!.id);
 
     const nv1Line = lines.find((l) => l.employee_id === MOCK_EMP1_ID)!;
-    expect(nv1Line.base_amount).toBe(475000);
-    expect(nv1Line.overtime_amount).toBe(75000);
+    expect(nv1Line.base_amount).toBe(450000);
+    expect(nv1Line.overtime_amount).toBe(50000);
     expect(nv1Line.pending_amount).toBe(25000);
-    expect(nv1Line.gross_amount).toBe(475000);
+    expect(nv1Line.gross_amount).toBe(450000);
     expect(nv1Line.confidence).toBe('pending');
 
     const nv2Line = lines.find((l) => l.employee_id === MOCK_EMP2_ID)!;
-    expect(nv2Line.base_amount).toBe(4012500);
-    expect(nv2Line.overtime_amount).toBe(112500);
-    expect(nv2Line.gross_amount).toBe(4012500);
+    expect(nv2Line.base_amount).toBe(3975000);
+    expect(nv2Line.overtime_amount).toBe(75000);
+    expect(nv2Line.gross_amount).toBe(3975000);
     expect(nv2Line.confidence).toBe('ready');
   });
 
@@ -1213,5 +1218,334 @@ describe('MEEHOA TIME Recovery - Mock Acceptance Suite (TC01-TC08)', () => {
     expect(orgSwaps.length).toBe(4);
     expect(orgSwaps.find((s) => s.id === swapCompeting.id)?.status).toBe('cancelled');
     expect((await fetchPendingApprovals(orgId)).some((a) => a.id === swapCompeting.id)).toBe(false);
+  });
+
+  it('TC12: Day multipliers (owner-only, non-stacking, overnight VN split, swap into multiplied day, 1x extra time & locked period immutability)', async () => {
+    const orgId = getMockState().organizationId;
+    await signIn('QL01', '123456');
+
+    await provisionStaff({
+      employeeCode: 'QLADMIN',
+      fullName: 'Quản lý Admin',
+      role: 'admin',
+      payrollType: 'monthly',
+      hourlyRate: 0,
+      monthlySalary: 9000000,
+      effectiveDate: '2026-12-01',
+      password: 'TestAdmin#123',
+    });
+    await updateStaffProfile(MOCK_EMP1_ID, {
+      payroll_type: 'hourly',
+      hourly_rate: 30000,
+      effective_date: '2026-12-01',
+    });
+    await updateStaffProfile(MOCK_EMP2_ID, {
+      payroll_type: 'hourly',
+      hourly_rate: 30000,
+      effective_date: '2026-12-01',
+    });
+    await signOut();
+
+    // Non-owners (admin & employee) cannot modify day multipliers
+    await signIn('QLADMIN', 'TestAdmin#123');
+    await expect(
+      upsertDayMultipliers({ dates: ['2026-12-11'], multiplier: 2 }),
+    ).rejects.toThrow('OWNER_REQUIRED_FOR_DAY_MULTIPLIER');
+    await expect(removeDayMultiplier({ workDate: '2026-12-11' })).rejects.toThrow(
+      'OWNER_REQUIRED_FOR_DAY_MULTIPLIER',
+    );
+    await signOut();
+
+    await signIn('NV01', '123456');
+    await expect(
+      upsertDayMultipliers({ dates: ['2026-12-11'], multiplier: 2 }),
+    ).rejects.toThrow('OWNER_REQUIRED_FOR_DAY_MULTIPLIER');
+    await signOut();
+
+    // Owner sets 1.5x on 2026-12-11 & 2026-12-12, overwrites 2026-12-11 -> 2x (no stacking), tests remove on 2026-12-13
+    await signIn('QL01', '123456');
+    await upsertDayMultipliers({
+      dates: ['2026-12-11', '2026-12-12'],
+      multiplier: 1.5,
+      label: 'Cuối tuần 1,5×',
+    });
+    await upsertDayMultipliers({
+      dates: ['2026-12-11'],
+      multiplier: 2,
+      label: 'Ngày đặc biệt 2×',
+    });
+    await upsertDayMultipliers({
+      dates: ['2026-12-13'],
+      multiplier: 3,
+      label: 'Nháp 3×',
+    });
+    await removeDayMultiplier({ workDate: '2026-12-13' });
+
+    const activeMultipliers = await fetchDayMultipliers(orgId);
+    expect(activeMultipliers.find((d) => d.work_date === '2026-12-11')?.multiplier).toBe(2);
+    expect(activeMultipliers.find((d) => d.work_date === '2026-12-12')?.multiplier).toBe(1.5);
+    expect(activeMultipliers.some((d) => d.work_date === '2026-12-13')).toBe(false);
+
+    const histories = await fetchDayMultiplierHistories(orgId);
+    expect(histories.some((h) => h.work_date === '2026-12-11' && h.action === 'set')).toBe(true);
+    expect(
+      histories.some(
+        (h) =>
+          h.work_date === '2026-12-11' &&
+          h.action === 'update' &&
+          h.old_multiplier === 1.5 &&
+          h.new_multiplier === 2,
+      ),
+    ).toBe(true);
+    expect(histories.some((h) => h.work_date === '2026-12-13' && h.action === 'remove')).toBe(true);
+
+    // Schedule normal day, 2x day, overnight crossing into 2x day, and future swap shifts
+    await saveWeeklyShifts(
+      orgId,
+      MOCK_OWNER_ID,
+      [
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-09T08:00:00+07:00',
+          ends_at: '2026-12-09T12:00:00+07:00',
+          note: 'Ca thường 1x',
+        },
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-11T08:00:00+07:00',
+          ends_at: '2026-12-11T12:00:00+07:00',
+          note: 'Ca ngày 2x',
+        },
+        {
+          employee_id: MOCK_EMP2_ID,
+          location_id: null,
+          starts_at: '2026-12-10T22:00:00+07:00',
+          ends_at: '2026-12-11T02:00:00+07:00',
+          note: 'Ca qua đêm 1x -> 2x',
+        },
+        {
+          employee_id: MOCK_EMP2_ID,
+          location_id: null,
+          starts_at: '2026-12-12T08:00:00+07:00',
+          ends_at: '2026-12-12T12:00:00+07:00',
+          note: 'Ca đổi ngày 1.5x',
+        },
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-14T08:00:00+07:00',
+          ends_at: '2026-12-14T12:00:00+07:00',
+          note: 'Ca đổi ngày thường',
+        },
+      ],
+      '2026-12-08T00:00:00+07:00',
+      '2026-12-15T23:59:59+07:00',
+      [MOCK_EMP1_ID, MOCK_EMP2_ID],
+    );
+    await signOut();
+
+    // NV01 punches 09/12 (late 4m within 5m grace -> full 240m regular) & 11/12 (late 3m, out +20m)
+    await signIn('NV01', '123456');
+    setMockNow('2026-12-09T08:04:00+07:00');
+    const sh09 = await fetchAttendanceShift(MOCK_EMP1_ID);
+    await recordAttendance({
+      organizationId: orgId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: sh09!.id,
+      event: 'check_in',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    setMockNow('2026-12-09T12:00:00+07:00');
+    await recordAttendance({
+      organizationId: orgId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: sh09!.id,
+      event: 'check_out',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+
+    setMockNow('2026-12-11T08:03:00+07:00');
+    const sh11 = await fetchAttendanceShift(MOCK_EMP1_ID);
+    await recordAttendance({
+      organizationId: orgId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: sh11!.id,
+      event: 'check_in',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    setMockNow('2026-12-11T12:20:00+07:00');
+    await recordAttendance({
+      organizationId: orgId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: sh11!.id,
+      event: 'check_out',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    // Raw punches stay untouched
+    const raw11Punches = await fetchAttendanceForShift(sh11!.id);
+    expect(
+      new Date(raw11Punches.find((e) => e.event === 'check_in')!.occurred_at).getTime(),
+    ).toBe(new Date('2026-12-11T08:03:00+07:00').getTime());
+    expect(
+      new Date(raw11Punches.find((e) => e.event === 'check_out')!.occurred_at).getTime(),
+    ).toBe(new Date('2026-12-11T12:20:00+07:00').getTime());
+    await submitOvertimeRequest({
+      shiftId: sh11!.id,
+      requestedMinutes: 20,
+      reason: 'Ở lại gói hoa giao gấp',
+    });
+    await signOut();
+
+    // NV02 punches overnight shift: 10/12 22:00 -> 11/12 02:00
+    await signIn('NV02', '123456');
+    setMockNow('2026-12-10T22:00:00+07:00');
+    const shOvernight = await fetchAttendanceShift(MOCK_EMP2_ID);
+    await recordAttendance({
+      organizationId: orgId,
+      employeeId: MOCK_EMP2_ID,
+      shiftId: shOvernight!.id,
+      event: 'check_in',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    setMockNow('2026-12-11T02:00:00+07:00');
+    await recordAttendance({
+      organizationId: orgId,
+      employeeId: MOCK_EMP2_ID,
+      shiftId: shOvernight!.id,
+      event: 'check_out',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    await signOut();
+
+    // Before extra-time approval: NV01 gets 120k (1x) + 240k (2x) = 360k, 0 extra, 20m pending;
+    // NV02 gets 60k (10/12 2h @ 1x) + 120k (11/12 2h @ 2x) = 180k
+    await signIn('QL01', '123456');
+    const period = await refreshPayrollPeriod();
+    let lines = await fetchPayrollLines(period!.id);
+    let nv1 = lines.find((l) => l.employee_id === MOCK_EMP1_ID)!;
+    const nv2 = lines.find((l) => l.employee_id === MOCK_EMP2_ID)!;
+
+    expect(nv1.regular_minutes).toBe(480);
+    expect(nv1.day_multiplier_minutes).toBe(240);
+    expect(nv1.day_multiplier_amount).toBe(120000);
+    expect(nv1.overtime_minutes).toBe(0);
+    expect(nv1.overtime_amount).toBe(0);
+    expect(nv1.pending_minutes).toBe(20);
+    expect(nv1.gross_amount).toBe(360000);
+
+    expect(nv2.regular_minutes).toBe(240);
+    expect(nv2.day_multiplier_minutes).toBe(120);
+    expect(nv2.day_multiplier_amount).toBe(60000);
+    expect(nv2.gross_amount).toBe(180000);
+    expect(nv2.day_multiplier_breakdown).toEqual([
+      expect.objectContaining({
+        work_date: '2026-12-10',
+        minutes: 120,
+        multiplier: 1,
+        base_amount: 60000,
+        extra_amount: 0,
+        total_amount: 60000,
+      }),
+      expect.objectContaining({
+        work_date: '2026-12-11',
+        minutes: 120,
+        multiplier: 2,
+        label: 'Ngày đặc biệt 2×',
+        base_amount: 60000,
+        extra_amount: 60000,
+        total_amount: 120000,
+      }),
+    ]);
+
+    // Confirm 20m extra time -> separate +10,000đ (1x exact, no day multiplier) => 370,000đ
+    const approvals = await fetchPendingApprovals(orgId);
+    const otReq = approvals.find((a) => a.shiftId === sh11!.id && a.kind === 'overtime')!;
+    await reviewApproval(otReq, true, MOCK_OWNER_ID, orgId, { approvedMinutes: 20 });
+    await refreshPayrollPeriod(period!.id);
+    lines = await fetchPayrollLines(period!.id);
+    nv1 = lines.find((l) => l.employee_id === MOCK_EMP1_ID)!;
+    expect(nv1.overtime_minutes).toBe(20);
+    expect(nv1.overtime_amount).toBe(10000);
+    expect(nv1.day_multiplier_amount).toBe(120000);
+    expect(nv1.pending_minutes).toBe(0);
+    expect(nv1.gross_amount).toBe(370000);
+    await signOut();
+
+    // Mutual swap moves NV01 into 2026-12-12 (1.5x day), and working it credits +60k to NV01
+    setMockNow('2026-12-11T15:00:00+07:00');
+    await signIn('NV01', '123456');
+    const swappable = await fetchSwappableShifts('2026-12-11T15:00:00+07:00', '2026-12-20T00:00:00+07:00');
+    const nv1Shift14 = swappable.find((s) => s.employee_id === MOCK_EMP1_ID && s.starts_at.startsWith('2026-12-14'))!;
+    const nv2Shift12 = swappable.find((s) => s.employee_id === MOCK_EMP2_ID && s.starts_at.startsWith('2026-12-12'))!;
+    const swapReq = await requestShiftSwap({
+      requesterShiftId: nv1Shift14.shift_id,
+      targetShiftId: nv2Shift12.shift_id,
+    });
+    await signOut();
+
+    await signIn('NV02', '123456');
+    const acceptedSwap = await respondShiftSwap({ swapId: swapReq.id, decision: 'accepted' });
+    expect(acceptedSwap.status).toBe('accepted');
+    await signOut();
+
+    await signIn('NV01', '123456');
+    setMockNow('2026-12-12T08:00:00+07:00');
+    const swappedShiftOn12 = await fetchAttendanceShift(MOCK_EMP1_ID);
+    expect(swappedShiftOn12?.id).toBe(nv2Shift12.shift_id);
+    await recordAttendance({
+      organizationId: orgId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: swappedShiftOn12!.id,
+      event: 'check_in',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    setMockNow('2026-12-12T12:00:00+07:00');
+    await recordAttendance({
+      organizationId: orgId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: swappedShiftOn12!.id,
+      event: 'check_out',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    await signOut();
+
+    await signIn('QL01', '123456');
+    await refreshPayrollPeriod(period!.id);
+    lines = await fetchPayrollLines(period!.id);
+    nv1 = lines.find((l) => l.employee_id === MOCK_EMP1_ID)!;
+    // +4h on 12/12 @ 1.5x = 180,000đ (120k base + 60k extra) -> total 370k + 180k = 550k
+    expect(nv1.day_multiplier_minutes).toBe(480);
+    expect(nv1.day_multiplier_amount).toBe(180000);
+    expect(nv1.gross_amount).toBe(550000);
+
+    // Locking payroll blocks future multiplier edits in the locked period & preserves snapshot
+    await lockPayroll(period!.id);
+    await expect(
+      upsertDayMultipliers({ dates: ['2026-12-11'], multiplier: 3 }),
+    ).rejects.toThrow('PAYROLL_PERIOD_LOCKED');
+    await expect(removeDayMultiplier({ workDate: '2026-12-11' })).rejects.toThrow(
+      'PAYROLL_PERIOD_LOCKED',
+    );
+    const lockedLines = await fetchPayrollLines(period!.id);
+    expect(lockedLines.find((l) => l.employee_id === MOCK_EMP1_ID)?.gross_amount).toBe(550000);
+    expect(lockedLines.find((l) => l.employee_id === MOCK_EMP2_ID)?.gross_amount).toBe(180000);
   });
 });

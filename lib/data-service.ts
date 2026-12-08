@@ -92,6 +92,42 @@ export interface DbPayrollPeriod {
   locked_by?: string | null;
 }
 
+export interface DayMultiplierBreakdownEntry {
+  work_date: string;
+  minutes: number;
+  multiplier: number;
+  label: string | null;
+  base_amount: number;
+  extra_amount: number;
+  total_amount: number;
+}
+
+export interface DbDayMultiplier {
+  id: string;
+  organization_id: string;
+  work_date: string;
+  multiplier: number;
+  label: string | null;
+  active: boolean;
+  updated_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DbDayMultiplierHistory {
+  id: string;
+  organization_id: string;
+  work_date: string;
+  action: 'set' | 'update' | 'remove';
+  old_multiplier: number | null;
+  new_multiplier: number | null;
+  old_label: string | null;
+  new_label: string | null;
+  note: string | null;
+  changed_by: string | null;
+  changed_at: string;
+}
+
 export interface DbPayrollLine {
   id: string;
   period_id: string;
@@ -100,10 +136,13 @@ export interface DbPayrollLine {
   regular_minutes: number;
   overtime_minutes: number;
   holiday_minutes?: number;
+  day_multiplier_minutes?: number;
   pending_minutes: number;
   base_amount: number;
   overtime_amount?: number;
   holiday_amount?: number;
+  day_multiplier_amount?: number;
+  day_multiplier_breakdown?: DayMultiplierBreakdownEntry[];
   adjustment_amount: number;
   pending_amount: number;
   gross_amount: number;
@@ -659,6 +698,82 @@ export async function fetchWageHistories(organizationId: string): Promise<DbWage
     .limit(50);
   if (error || !data) return [];
   return data as DbWageHistoryRow[];
+}
+
+// Day Multipliers ("Nhân lương theo ngày")
+export async function fetchDayMultipliers(organizationId: string): Promise<DbDayMultiplier[]> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.fetchDayMultipliers();
+  if (!hasSupabase || !supabase) return [];
+
+  const { data, error } = await supabase
+    .from('day_multipliers')
+    .select('*')
+    .eq('organization_id', organizationId)
+    .eq('active', true)
+    .order('work_date', { ascending: true });
+  if (error || !data) return [];
+  return (data as DbDayMultiplier[]).map((r) => ({ ...r, multiplier: Number(r.multiplier) }));
+}
+
+export async function fetchDayMultiplierHistories(
+  organizationId: string,
+): Promise<DbDayMultiplierHistory[]> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.fetchDayMultiplierHistories();
+  if (!hasSupabase || !supabase) return [];
+
+  const { data, error } = await supabase
+    .from('day_multiplier_histories')
+    .select('*')
+    .eq('organization_id', organizationId)
+    .order('changed_at', { ascending: false })
+    .limit(80);
+  if (error || !data) return [];
+  return (data as DbDayMultiplierHistory[]).map((h) => ({
+    ...h,
+    old_multiplier: h.old_multiplier != null ? Number(h.old_multiplier) : null,
+    new_multiplier: h.new_multiplier != null ? Number(h.new_multiplier) : null,
+  }));
+}
+
+export async function upsertDayMultipliers(input: {
+  dates: string[];
+  multiplier: number;
+  label?: string;
+  note?: string;
+}): Promise<DbDayMultiplier[]> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.upsertDayMultipliers(input);
+  if (!hasSupabase || !supabase) throw new Error('Supabase client unavailable');
+
+  const { data, error } = await supabase.rpc('upsert_day_multipliers', {
+    p_dates: input.dates,
+    p_multiplier: input.multiplier,
+    p_label: input.label?.trim() || null,
+    p_note: input.note?.trim() || null,
+  });
+  if (error) throw error;
+  return ((data || []) as DbDayMultiplier[]).map((r) => ({
+    ...r,
+    multiplier: Number(r.multiplier),
+  }));
+}
+
+export async function removeDayMultiplier(input: {
+  workDate: string;
+  note?: string;
+}): Promise<boolean> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.removeDayMultiplier(input);
+  if (!hasSupabase || !supabase) throw new Error('Supabase client unavailable');
+
+  const { data, error } = await supabase.rpc('remove_day_multiplier', {
+    p_work_date: input.workDate,
+    p_note: input.note?.trim() || null,
+  });
+  if (error) throw error;
+  return Boolean(data);
 }
 
 // Attendance
