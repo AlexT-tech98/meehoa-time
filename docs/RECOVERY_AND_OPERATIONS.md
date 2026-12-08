@@ -1,94 +1,81 @@
-# MEEHOA TIME — Hướng dẫn Khôi phục, Kiểm thử & Bàn giao Triển khai
+# MEEHOA TIME — Hướng dẫn Khôi phục, Thử nghiệm iPhone & Bàn giao Triển khai
 
 > **Kết luận trạng thái hiện tại:** **CHƯA SẴN SÀNG DEPLOY**  
-> 1. **Kho Supabase sạch (`MEEHOA TIME` / `kuawjxyzmbdnrrzbadob`):** **ĐÃ DỰNG VÀ ĐẠT E2E BẰNG TÀI KHOẢN GIẢ** (`7/7` migration, 2 Edge Functions `ACTIVE`, kịch bản `T1–T6` + đối chiếu tiền công theo giờ VND + khóa kỳ đạt trên Supabase Hosted thật).  
-> 2. **iPhone thật & GPS tại tiệm:** **CHƯA ĐẠT** — chưa thử trên Safari iPhone thật tại tiệm; mới kiểm tra HTTP/WebView trên bản xem thử HTTPS dùng dữ liệu giả.  
-> 3. **Chính sách tiền công chưa chốt (3 mục):** chủ tiệm đã chốt **lương theo giờ** cho luồng vận hành hiện tại, nhưng **3 mục hệ số/phút lẻ** (hệ số ngày lễ, hệ số tăng ca, cách trả phút lẻ sau duyệt OT) hiện mới dùng số thử nghiệm, cần chốt trước khi tính lương thật.  
-> 4. **Phạm vi bảo toàn:** **Chưa thay đổi** DNS `meehoasg.com`, cài đặt GitHub Pages `chamcong.meehoasg.com`, nhánh `main`, hay nhóm `meehoasgg` / kho OPS (`zxnfhshnavbmvdthrmrd`).
+> 1. **Kho Supabase sạch (`MEEHOA TIME` / `kuawjxyzmbdnrrzbadob`):** **ĐÃ DỰNG, KHỚP LỊCH SỬ `7/7` & ĐẠT E2E BẰNG TÀI KHOẢN GIẢ** (`202609160001` → `202612070001`, 2 Edge Functions `ACTIVE`, kịch bản `T1–T6` + đối chiếu lương VND + khóa kỳ).  
+> 2. **iPhone Safari tại tiệm:** **Đã đạt phần ngoài vùng** (anh đã thử thực tế ngoài vùng `120m` và hệ thống báo **`Ngoài phạm vi`**); **CHƯA ĐẠT phần trong vùng `120m`** (chưa thử check-in → check-out → tải lại trên bản nối kho thật tại tiệm).  
+> 3. **Chính sách tiền công chưa chốt (3 mục):** Chủ tiệm đã chốt **lương theo giờ** cho luồng vận hành hiện tại; **3 mục hệ số ngày lễ, hệ số tăng ca (OT), cách trả phần phút lẻ sau duyệt OT** hiện chỉ dùng số thử nghiệm, cần chốt trước khi tính lương thật.  
+> 4. **Phạm vi bảo toàn:** **Chưa thay đổi** DNS `meehoasg.com`, cài đặt GitHub Pages `chamcong.meehoasg.com`, nhánh `main` (`62cd2d5`), hay nhóm `meehoasgg` / kho OPS (`zxnfhshnavbmvdthrmrd`).
 
 ---
 
-## 1. Phân tách môi trường đã kiểm chứng (Không nhầm bản giả với kho thật)
+## 1. Phân tách bản thử nối kho sạch vs. bản giả trình duyệt
 
-| Thành phần | Kho / Môi trường thực tế | Kết quả đã xác minh | Giới hạn / phần chưa thử |
+| Môi trường / URL | Kết nối dữ liệu | Giới hạn truy cập | Mục đích & trạng thái |
 |---|---|---|---|
-| **CSDL + Auth + Edge Functions (kho sạch)** | Hosted Supabase `meehoa-time-clean` (`kuawjxyzmbdnrrzbadob`, nhóm `MEEHOA TIME`, `ap-southeast-1`, Postgres `17.12.0.002`) | Đạt `7/7` migration, 2 Edge Functions (`employee-login`, `admin-staff`), `T1–T6` + RLS + khóa kỳ với `QL01`, `NV01`, `NV02` | Dùng tài khoản/dữ liệu giả; chưa nối web thật hay chạy trên Safari iPhone thật |
-| **Bản xem thử HTTPS riêng** | Cloudflare Pages `https://meehoa-time-preview.pages.dev/` (deploy `dab5a774-fd50-4f5c-869b-83712e685273`) | HTTPS hợp lệ (`HTTP/2 200`), tách khỏi `chamcong.meehoasg.com` và OPS | Đóng gói với `VITE_MOCK_ACCEPTANCE=1` (`hasSupabase = false`), dùng dữ liệu giả trong bộ nhớ trình duyệt |
-| **Kiểm thử iPhone thật + GPS tại tiệm** | Chưa thực hiện | **CHƯA ĐẠT** | Cần chủ tiệm mở link xem thử bằng Safari trên iPhone thật tại tiệm trong/ngoài vùng `120m` |
-| **Kiểm thử local & mã nguồn** | `vitest`, `oxlint`, `tsc --noEmit`, PostgreSQL 17 PGlite, `build:static` | Xem chi tiết trong [ACCEPTANCE_REPORT_MOCK.md](ACCEPTANCE_REPORT_MOCK.md) | Kiểm tra logic, SQL schema và sạch mock trên bundle sản xuất |
+| **Bản thử riêng nối kho sạch (dùng để test tại tiệm):** `https://meehoa-time-staging.meehoasg.workers.dev/` | Nối **trực tiếp** `meehoa-time-clean` (`kuawjxyzmbdnrrzbadob`, **không mock**) | Khóa **Cloudflare Access** (`MEEHOA Owner Only`, OTP qua `workjocelyn7@gmail.com`; truy cập chưa xác thực trả `HTTP/2 302`) | **Dùng bản này để anh thử trong vùng `120m` trên iPhone.** Đã xếp sẵn 4 ca giả cho `NVTEST` (`08/12–11/12`). |
+| **Bản xem thử HTTPS mock cũ:** `https://meehoa-time-preview.pages.dev/` | Chế độ mock (`VITE_MOCK_ACCEPTANCE=1`, chỉ lưu trong trình duyệt) | Cloudflare Pages (chỉ dữ liệu giả) | Chỉ dùng test giao diện offline/mock trước đây; **không dùng cho đợt kiểm thử nối kho lần này.** |
+| **Kho test nội bộ trên `kuawjxyzmbdnrrzbadob`** | Tổ chức E2E (`QL01`/`NV01`/`NV02`) đã khóa kỳ `2026-12-01..2026-12-31` | RLS chặt theo tổ chức | Giữ nguyên làm bằng chứng đối chiếu `T1–T6`. |
+| **Tổ chức thử iPhone trên `kuawjxyzmbdnrrzbadob`** | **`MEEHOA TIME - Thử nghiệm iPhone`** (`QLTEST`, `NVTEST`, kỳ `2026-12` đang mở) | RLS tách biệt hoàn toàn với `QL01` & OPS | Phục vụ test Safari iPhone tại tiệm ghi nhận vào Postgres thật. |
 
 ---
 
-## 2. Kịch bản ngắn để anh thử trên iPhone thật tại tiệm (Bản xem thử HTTPS giả)
+## 2. Hướng dẫn ngắn để anh thử tại tiệm trên Safari iPhone
 
-- **Link xem thử HTTPS:** `https://meehoa-time-preview.pages.dev/` (bản này chỉ chạy dữ liệu giả cục bộ trên trình duyệt để test giao diện & GPS Safari, không đọc/ghi kho `kuawjxyzmbdnrrzbadob` hay web thật).
-- *(Mở trực tiếp trên Safari iPhone để bật quyền Vị trí chính xác; màn hình đăng nhập bản xem thử có sẵn 3 nút vào nhanh **1 chạm**, không cần nhập mật khẩu).*
+*(Dùng bản nối kho thật **`https://meehoa-time-staging.meehoasg.workers.dev/`**, tuyệt đối không dùng bản giả trình duyệt. Thông tin đăng nhập tài khoản giả `NVTEST` và `QLTEST` được lưu cục bộ trong tệp tạm ở máy, không đưa lên git/báo cáo).*
 
-1. **Thử chấm công & cảnh báo 20 phút (`NV giờ (NV01)`):**
-   - Mở `https://meehoa-time-preview.pages.dev/` → xác nhận ổ khóa HTTPS hợp lệ → bấm nút **`NV giờ (NV01)`** → vào tab **`Chấm công GPS`**.
-   - Kiểm tra tên ca hiển thị đúng ca được xếp trên lịch (không còn cố định `10:00–18:00`).
-   - Đứng trong phạm vi `120m` → bấm **Check-in** (chỉ báo thành công sau khi xử lý xong), reload trang để xác nhận trạng thái giữ nguyên.
-   - Thử đứng ngoài vùng `> 120m` hoặc tắt mạng rồi bấm để xác nhận app báo lỗi rõ và không tạo lượt trùng.
-   - *(Nếu chấm ra sau giờ kết thúc ca trên lịch, UI hiện cảnh báo số phút làm thêm và cho phép bấm **`Gửi yêu cầu tăng ca (... phút)`**; khi chưa duyệt sẽ không cộng vào lương).*
-2. **Thử duyệt, tách quỹ lương & khóa kỳ (`Quản lý (QL01)`):**
-   - Chuyển sang **`Quản lý (QL01)`** → vào tab **`Duyệt đơn`** (duyệt/từ chối giải trình hoặc tăng ca) → vào tab **`Bảng lương`**: xác nhận tách riêng **`Công theo ca`**, **`OT đã duyệt`**, **`Nhân lương ngày lễ`**, kèm mục **`Chờ duyệt`** và ghi chú công thức thử nghiệm.
+### Các ca thử đã xếp sẵn cho `NVTEST` (giờ Việt Nam UTC+7, địa điểm `10.7932193, 106.7037517`, bán kính `120m`)
+- `2026-12-08 22:00 → 2026-12-09 01:00` (*Ca thử iPhone tối 08/12*)
+- `2026-12-09 08:00 → 2026-12-09 18:00` (*Ca thử iPhone 09/12*)
+- `2026-12-10 10:00 → 2026-12-10 18:00` (*Ca thử iPhone 10/12*)
+- `2026-12-11 10:00 → 2026-12-11 18:00` (*Ca thử iPhone 11/12*)
+
+### Kịch bản 5 bước tại tiệm
+1. **Mở khóa & đăng nhập:** Mở `https://meehoa-time-staging.meehoasg.workers.dev/` bằng **Safari trên iPhone** → nhập email OTP (`workjocelyn7@gmail.com`) để qua lớp Cloudflare Access → đăng nhập bằng tài khoản giả **`NVTEST`**.
+2. **Xác nhận hiện đúng ca trên kho:** Vào tab **`Chấm công GPS`**, kiểm tra footer hiện **`Supabase Cloud (Singapore)`** và thẻ ca hiện đúng ca được xếp (ví dụ `22:00 — 01:00 (+1 ngày)` hoặc `08:00 — 18:00`, không cố định `10:00–18:00`).
+3. **Thử trong vùng `120m` — Chấm vào:** Đứng trong tiệm (bật *Vị trí chính xác* cho Safari) → bấm **`Bấm Check-in bằng GPS`** → đợi máy chủ xác nhận hiển thị giờ check-in.
+4. **Thử trong vùng `120m` — Chấm ra & tải lại trang:** Bấm **Check-out** → **tải lại trang Safari (`Reload`)** → kiểm tra giờ check-in/check-out và trạng thái ca/giờ công **vẫn còn nguyên**.
+5. **Báo lại cho agent đối chiếu kho:** Nhắn lại sau khi thử xong để agent truy vấn bảng `attendance_events` trên `kuawjxyzmbdnrrzbadob` xác nhận mỗi lượt `check_in` / `check_out` **chỉ lưu đúng 1 dòng**, không trùng.
 
 ---
 
-## 3. Quy tắc nghiệp vụ đã cài & 3 mục chính sách lương cần anh chốt
+## 3. Lỗi đóng gói thực tế đã phát hiện & xử lý ở `lib/supabase.ts`
 
-### Quy tắc chấm công & tính công đã khóa trên nhánh `fix/meehoa-time-recovery`
-1. Lấy **ca đã xếp trên lịch làm chuẩn** đối chiếu giờ vào/ra thực tế.
-2. **Giữ nguyên giờ chấm gốc** trong `attendance_events`, **không làm tròn** (`rounding_minutes = 0`) và **không tự cộng thời gian ngoài ca vào lương**.
-3. **Đi trễ tối đa 5 phút** (`<= 5p`) vẫn tính **đủ cả ca** nếu hoàn tất các điều kiện còn lại của ca (đã chấm vào/ra hợp lệ, không về sớm).
-4. **Làm thêm sau ca (ví dụ ca 4 tiếng, đủ ca và ra muộn 20 phút):** chỉ ghi nhận **4 tiếng công thường**; hiển thị cảnh báo:
-   > *"Bạn làm thêm 20 phút so với ca đã xếp. Nếu được yêu cầu ở lại hoặc có tăng ca, hãy gửi yêu cầu tăng ca để quản lý duyệt."*
-   và cho gửi yêu cầu **tối đa đúng số phút thực tế ngoài ca (`20` phút)** qua RPC `submit_overtime_request`. Khi chưa duyệt **không tính vào lương**.
-5. **Quên chấm ra:** giữ ở trạng thái **chờ xác nhận** (`missing_check_out`), chặn khóa kỳ lương, không tự coi là nghỉ hoặc tăng ca.
-6. **Tách riêng 3 nhóm trong bảng lương & dữ liệu:** `Công theo ca` (`regular_minutes`), `OT đã duyệt` (`overtime_minutes`), và `Nhân lương ngày lễ` (`shifts.is_holiday` → `holiday_minutes`, tạm để `holiday_amount = 0` chờ chủ tiệm chốt hệ số).
+Trong lúc dựng và chạy thử bản static nối kho thật (`npm run build:static`), phát hiện **`lib/supabase.ts` trước đây kiểm tra `'env' in import.meta`**, khiến trình duyệt khi tải ES module trả kết quả `false` và báo lỗi **`"Supabase chưa được cấu hình"`** dù lúc build đã truyền `VITE_SUPABASE_URL` và `VITE_SUPABASE_ANON_KEY`.
+- **Đã sửa:** cập nhật `lib/supabase.ts` đọc trực tiếp `import.meta.env?.VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `VITE_SUPABASE_PUBLISHABLE_KEY` (Vite inline tĩnh trực tiếp vào bundle sản xuất).
+- **Đã kiểm chứng lại:** sau khi build lại và deploy phiên bản mới (`9c14b055`), xác minh bundle không còn chuỗi `'env' in import.meta` và không chứa `mock-acceptance-store`; đăng nhập `NVTEST` trên bundle này gọi `employee-login` tới `kuawjxyzmbdnrrzbadob` thành công (`HTTP 200`) và tải đúng 4 ca xếp sẵn.
 
-### Phân định quy tắc đã chốt vs. 3 mục CHƯA tự đặt trước khi chốt lương thật
+---
 
-| Chính sách | Trạng thái | Giá trị thử nghiệm đang chạy trên kho test | Cần anh chốt trước khi tính lương thật |
+## 4. Đối chiếu cấu trúc, lịch sử cài đặt `7/7` & lưu trữ mã nguồn
+
+- **Lưu trữ bản mã đã kiểm thử:** Toàn bộ mã nguồn, 7 file SQL migration và báo cáo nghiệm thu được lưu công khai/kiểm soát phiên bản trên nhánh **`fix/meehoa-time-recovery`** của repo `https://github.com/AlexT-tech98/meehoa-time` (chưa merge vào `main`).
+- **Đối chiếu lịch sử cài đặt để lần sau KHÔNG chạy lại 7 bước đã cài:**
+  - Bảng `supabase_migrations.schema_migrations` trên `kuawjxyzmbdnrrzbadob` đã được căn khớp **1:1** với tiền tố 7 file trong `supabase/migrations/`:
+    1. `202609160001` — `202609160001_initial_schema`
+    2. `202609160002` — `202609160002_functions`
+    3. `202609160003` — `202609160003_v1_complete_schema`
+    4. `202610020001` — `202610020001_production_readiness`
+    5. `202610020002` — `202610020002_staff_compensation_history`
+    6. `202610020003` — `202610020003_exception_payable_review`
+    7. `202612070001` — `202612070001_recovery_production_readiness`
+  - **Cấu trúc đã đối chiếu:** `16/16` bảng `public` đã bật RLS (`relrowsecurity = true`), view `public.payroll_fund_realtime` bật `{security_invoker=true}`, `5` trigger bảo vệ bất biến (`shifts` và `payroll_*`), `1` hàm `public.capture_attendance` duy nhất (9 tham số), `9` hàm nội bộ trong schema `private`, và 2 Edge Functions `ACTIVE` (`employee-login` `verify_jwt: false`, `admin-staff` `verify_jwt: true`).
+  - Nhờ khớp `version` 1:1, lần triển khai sau bằng `supabase db push` (hoặc tạo migration mới `> 202612070001` khi chốt 3 hệ số lương) sẽ nhận diện đủ `7/7` và **chỉ chạy phần bổ sung mới**, không chạy lại 7 bước đã cài.
+
+---
+
+## 5. Chính sách đã chốt vs. 3 mục CHƯA tự đặt
+
+| Chính sách | Trạng thái | Giá trị thử nghiệm đang dùng trên kho test | Cần anh chốt trước khi tính lương thật |
 |---|---|---|---|
 | **Tính lương theo giờ cho luồng hiện tại** | **ĐÃ CHỐT** | `(phút_hợp_lệ / 60) × đơn_giá_giờ` | Không còn là điểm nghẽn cho đợt triển khai này |
-| **1. Hệ số ngày lễ** | **CHƯA CHỐT** | Đang tách riêng `holiday_minutes`, đặt `holiday_amount = 0` và `holiday_multiplier = null` | Anh chốt hệ số ngày lễ (ví dụ `2.0×`, `3.0×`...) |
-| **2. Hệ số tăng ca (OT)** | **CHƯA CHỐT** | Tạm dùng **`1.5×`** làm số thử (`trial_pending_owner_approval`) | Anh chốt hệ số `1.5×`, `1.0×` hay phân biệt theo loại ngày |
-| **3. Cách trả phần phút lẻ sau duyệt OT** | **CHƯA CHỐT** | Tạm tính theo **phút chính xác** `(phút_duyệt / 60) × đơn_giá × hệ_số` (`exact_trial_pending_owner_approval`) | Anh chốt trả theo từng phút chính xác sau duyệt hay làm tròn theo block (`15p`/`30p`) |
+| **1. Hệ số ngày lễ** | **CHƯA CHỐT** | Tách riêng `holiday_minutes`, tạm để `holiday_amount = 0`, `holiday_multiplier = null` | Anh chốt hệ số ngày lễ |
+| **2. Hệ số tăng ca (OT)** | **CHƯA CHỐT** | Tạm dùng **`1.5×`** làm số thử | Anh chốt hệ số tăng ca |
+| **3. Cách trả phần phút lẻ sau duyệt OT** | **CHƯA CHỐT** | Tạm tính theo **số phút chính xác** sau duyệt | Anh chốt trả từng phút chính xác hay làm tròn block (`15p`/`30p`) |
 
 ---
 
-## 4. Hiện trạng kho Supabase sạch `meehoa-time-clean` (`MEEHOA TIME`)
+## 6. Phương án sửa HTTPS riêng cho web thật `chamcong.meehoasg.com` & Rollback (chỉ thực hiện khi duyệt triển khai)
 
-1. **Giải phóng suất Free & cô lập OPS:**
-   - Dự án cũ `MEEHOA CHECK IN` (`lhgjyujbodxsdnbttkln`) đã được kiểm tra chỉ đọc xác nhận không phục vụ nhân viên thật (`shifts: 0`, `attendance_events: 0`, `payroll_periods: 0`, `audit_logs: 0`) và đã chuyển sang trạng thái **Tạm dừng (`INACTIVE`)**.
-   - Nhóm `meehoasgg` và kho OPS (`zxnfhshnavbmvdthrmrd`) không bị chạm tới.
-2. **Kho sạch mới đang chạy kiểm thử:**
-   - Tổ chức: **`MEEHOA TIME`** (`xxtxfinkwkdewzgtwbpo`)
-   - Dự án: **`meehoa-time-clean`** (`kuawjxyzmbdnrrzbadob`, `ap-southeast-1`, Postgres `17.12.0.002`, `ACTIVE_HEALTHY`)
-   - Chuỗi migration đã áp dụng tuần tự **1 luồng duy nhất** (`supabase/migrations/`, đủ **`7/7`** trong `supabase_migrations.schema_migrations`: `202609160001` → `202612070001`).
-   - **Edge Functions (`ACTIVE`):** `employee-login` (`verify_jwt: false`), `admin-staff` (`verify_jwt: true`).
-   - **Security Advisors (`get_advisors`):** `0` lỗi (`ERROR`); có `2` cảnh báo mức `WARN`:
-     - `authenticated_security_definer_function_executable` (`8` hàm RPC cố ý cấp quyền cho `authenticated`: `capture_attendance`, `submit_overtime_request`, `review_overtime`, `review_explanation`, `review_attendance_exception`, `refresh_payroll_period`, `lock_payroll_period`, `save_staff_compensation`; trong khi `bootstrap_organization` và schema `private` đã thu hồi quyền khỏi `anon`/`authenticated`).
-     - `auth_leaked_password_protection` (tùy chọn bật HaveIBeenPwned trong Supabase Auth Dashboard trước khi mở vận hành thật).
-3. **Lưu ý khi phát hành thật (sau khi anh test iPhone & chốt 3 mục trên):**
-   - Trước khi phát hành nhân viên thật trên `kuawjxyzmbdnrrzbadob` (hoặc dựng một kho mới sạch hơn nếu muốn bỏ hết dòng ca/lương test `QL01`/`NV01`/`NV02` đã khóa kỳ `2026-12-01..2026-12-31`), cập nhật 3 chính sách đã chốt vào SQL + bật `Leaked Password Protection` trong Auth Settings, rồi mới cấu hình GitHub Variables (`SUPABASE_URL`, publishable/anon key) cho build production. Không bao giờ đưa `service_role` key, secret key hay mật khẩu vào git hoặc frontend.
-
----
-
-## 5. Phương án sửa HTTPS riêng cho web thật `chamcong.meehoasg.com` & Rollback
-
-### Hiện trạng đã xác minh (chưa thay đổi gì lúc này)
-- DNS `CNAME chamcong.meehoasg.com` → `alext-tech98.github.io.`, Cloudflare đang đặt `proxied: false` (DNS-only), `CAA meehoasg.com` rỗng.
-- GitHub Pages của `AlexT-tech98/meehoa-time` đang có `https_enforced: false` và chứng chỉ TLS của `https://chamcong.meehoasg.com/` chưa khớp hostname.
-
-### Cách sửa cô lập cho `chamcong.meehoasg.com` (khi được duyệt triển khai)
-1. Giữ nguyên bản ghi `chamcong` trên Cloudflare dạng `CNAME → alext-tech98.github.io.` với **DNS only (`proxied: false`)** — không đụng các bản ghi OPS.
-2. Trong repo `AlexT-tech98/meehoa-time` → **Settings → Pages → Custom domain**: bấm **Remove** `chamcong.meehoasg.com`, Save, đợi 1–2 phút rồi nhập lại `chamcong.meehoasg.com` để GitHub Pages cấp chứng chỉ Let's Encrypt mới.
-3. Chờ xác nhận TLS `curl -Iv https://chamcong.meehoasg.com/` trả chứng chỉ hợp lệ & HTTP `200`, sau đó bật **Enforce HTTPS**.
-
-### Thứ tự phát hành & Cách quay lại nếu có sự cố (Rollback)
-- **Thứ tự:** (1) Anh thử Safari + GPS trên iPhone thật tại tiệm → (2) Anh chốt 3 chính sách ngày lễ / OT / phút lẻ → (3) Cập nhật SQL chính thức & bật Auth Leaked Password Protection → (4) Cập nhật GitHub Variables trỏ kho sạch + sửa HTTPS `chamcong.meehoasg.com` → (5) Merge `fix/meehoa-time-recovery` vào `main` → (6) Chạy song song 1 kỳ lương với bảng chấm công hiện tại.
-- **Rollback nhanh (< 2 phút):**
-  - Giao diện web: chạy `git revert -m 1 <merge_commit_sha>` trên `main` và push (hoặc chạy lại workflow deploy ổn định trước đó trên GitHub Actions).
-  - Dữ liệu: giữ nguyên `attendance_events` (append-only), không chạy lệnh xóa/reset; mọi chênh lệch trong kỳ chạy song song tiếp tục đối soát theo bảng chấm công hiện tại của tiệm.
+- **Hiện trạng đã xác minh (không đụng lúc này):** DNS `CNAME chamcong.meehoasg.com` → `alext-tech98.github.io.` (`proxied: false`), GitHub Pages đang `https_enforced: false`.
+- **Cách sửa cô lập khi được duyệt:** giữ nguyên `CNAME` DNS-only trên Cloudflare (không đụng OPS) → Remove rồi nhập lại `chamcong.meehoasg.com` trong GitHub Pages Custom domain → kiểm tra TLS HTTP `200` → bật **Enforce HTTPS**, trỏ GitHub Variables sang kho sạch đã chốt chính sách, bật `Leaked Password Protection` trên Auth, rồi mới merge `fix/meehoa-time-recovery` vào `main`.
+- **Rollback nhanh (< 2 phút):** `git revert -m 1 <merge_commit_sha>` trên `main` cho giao diện web; giữ nguyên dữ liệu gốc append-only trong `attendance_events`.
