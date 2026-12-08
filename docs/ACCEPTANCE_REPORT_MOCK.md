@@ -1,51 +1,66 @@
-# MEEHOA TIME — Báo cáo Kiểm chứng Kỹ thuật & Nghiệm thu (Local + PostgreSQL 17 + Preview HTTPS)
+# MEEHOA TIME — Báo cáo Kiểm chứng Kỹ thuật & Nghiệm thu (Hosted Supabase + Local + Preview HTTPS)
 
 > **Kết luận trạng thái:** **CHƯA SẴN SÀNG DEPLOY**  
-> - **Supabase thật (`MEEHOA TIME`):** **CHƯA ĐẠT / BỊ CHẶN QUYỀN MCP** — `supabase_mcp` chỉ thấy org `meehoasgg` (chứa OPS `zxnfhshnavbmvdthrmrd`), không thấy/không có quyền trên org `MEEHOA TIME` hay dự án cũ `lhgjyujbodxsdnbttkln` (`MCP error -32600`).  
-> - **iPhone thật & GPS tại tiệm:** **CHƯA ĐẠT** — chưa thử trên Safari iPhone thật tại tiệm; mới dựng bản xem thử HTTPS riêng (`https://meehoa-time-preview.pages.dev/`) dùng dữ liệu giả để anh test trên iPhone.
+> - **Supabase thật (`MEEHOA TIME` / `meehoa-time-clean` `kuawjxyzmbdnrrzbadob`):** **ĐẠT E2E BẰNG TÀI KHOẢN GIẢ** (`7/7` migration, 2 Edge Functions `ACTIVE`, trọn luồng `T1–T6` + đối chiếu tiền công theo giờ VND + RLS + khóa kỳ đạt trên Postgres Hosted thật).  
+> - **iPhone thật & GPS tại tiệm:** **CHƯA ĐẠT** — chưa thử trên Safari iPhone thật tại tiệm; mới có bản xem thử HTTPS riêng dùng dữ liệu giả (`https://meehoa-time-preview.pages.dev/`).  
+> - **Chính sách lương còn mở (3 mục):** Đã chốt lương theo giờ cho luồng đang làm; còn **3 mục hệ số ngày lễ / hệ số tăng ca / cách trả phút lẻ sau duyệt OT** mới dùng số thử nghiệm (`1.5×`, phút chính xác, `holiday_amount = 0`).
 
 ---
 
 ## 1. Bảng bằng chứng kiểm thử theo từng môi trường
 
-| Phạm vi kiểm tra | Môi trường thực tế | Kết quả mới nhất | Phần còn thiếu / chưa kiểm chứng |
+| Phạm vi kiểm tra | Môi trường thực tế | Kết quả xác minh | Phần còn thiếu / lưu ý |
 |---|---|---|---|
-| **SQL Schema, RLS, Triggers & RPCs** | **PostgreSQL 17 thật** (PGlite WASM `verify-sql.mjs`, không mock DB) trên cả **DB A** (`00_FULL_SETUP_MEEHOA_V1.sql` + `202612070001`) và **DB B** (7 file `supabase/migrations/*.sql`) | **Đạt 10/10 nhóm kiểm tra** cho cả DB A và DB B (`exit code 0`) | Chưa chạy trên Supabase Hosted thật thuộc org `MEEHOA TIME`; chưa chạy Edge Functions runtime với Auth thật |
-| **Time Engine & Kịch bản nghiệm thu** | **Vitest** (`npm test`: `time-engine.test.ts` + `data-service.test.ts` + `acceptance-scenarios.test.ts`) | **40/40 PASS** | Dữ liệu trong bộ nhớ (mock adapter) phục vụ kiểm logic nghiệp vụ |
-| **Lint, TypeScript & Sạch bundle sản xuất** | `oxlint`, `tsc --noEmit`, `vite build:static` (không bật `VITE_MOCK_ACCEPTANCE`) | **0 errors / 0 warnings**; `NO_MOCK_STORE_IN_PROD_BUNDLE` | Chưa build kèm `SUPABASE_URL` / `ANON_KEY` của kho sạch thật |
-| **Bản xem thử HTTPS riêng** | Cloudflare Pages `meehoa-time-preview` (`https://meehoa-time-preview.pages.dev/`, deploy `dab5a774-fd50-4f5c-869b-83712e685273`) | **Deploy success**, `curl -sSI` trả TLS hợp lệ + `HTTP/2 200` cho HTML & 5 asset JS/CSS/SVG/Manifest | Chưa mở trực tiếp trên iPhone Safari thật hoặc Chrome DevTools từ host (`DevToolsActivePort` không tồn tại trên máy) |
+| **Trọn luồng Supabase Hosted (`T1–T6`)** | Dự án Free sạch `meehoa-time-clean` (`kuawjxyzmbdnrrzbadob`), nhóm `MEEHOA TIME`, Edge Functions `employee-login` + `admin-staff` + PostgREST/RPC thật | **Đạt 100% (`T1–T6`)** bằng 1 quản lý (`QL01`) + 2 nhân viên theo giờ giả (`NV01`, `NV02`) | Dùng tài khoản giả & GPS giả lập qua RPC; chưa test từ Safari iPhone thật; kỳ test `2026-12-01..2026-12-31` đã khóa |
+| **SQL Schema, Triggers & Advisors trên kho thật** | `kuawjxyzmbdnrrzbadob` (Postgres `17.12.0.002`) | **`7/7` migration**, 5 trigger bất biến, chỉ còn 1 hàm `capture_attendance` (9 tham số), `0` lỗi Security Advisor | `2` cảnh báo WARN (8 RPC `SECURITY DEFINER` cho `authenticated` và tắt `auth_leaked_password_protection`) |
+| **Time Engine & Kịch bản nghiệm thu** | **Vitest** (`npm test`: `time-engine.test.ts`, `data-service.test.ts`, `acceptance-scenarios.test.ts`) | **40/40 PASS** | Dữ liệu giả trong bộ nhớ (mock adapter) |
+| **Lint & TypeScript** | `npm run lint` (`oxlint`), `npx tsc --noEmit` | **0 errors / 0 warnings** | Đã chạy kiểm chứng sau lần sửa tài liệu cuối cùng |
+| **PostgreSQL 17 local & Production bundle** *(từ lần kiểm tra mã nguồn `fb37348`)* | PGlite DB A/B & `vite build:static` | **DB A & DB B đạt `10/10`**, `NO_MOCK_STORE_IN_PROD_BUNDLE` | Chỉ chạy trên DB giả lập cục bộ trước khi dựng `kuawjxyzmbdnrrzbadob` |
+| **Bản xem thử HTTPS riêng** | Cloudflare Pages `https://meehoa-time-preview.pages.dev/` (deploy `dab5a774-fd50-4f5c-869b-83712e685273`) | **HTTPS hợp lệ (`HTTP/2 200`)** | Chỉ chạy ở chế độ mock (`VITE_MOCK_ACCEPTANCE=1`, `hasSupabase = false`), chưa mở trên iPhone thật |
 
 ---
 
-## 2. Chi tiết bằng chứng trên PostgreSQL 17 thật (PGlite — DB A & DB B)
+## 2. Chi tiết kiểm thử E2E trên Hosted Supabase thật (`kuawjxyzmbdnrrzbadob`)
 
-Kiểm tra với role `anon` và `authenticated` (`auth.uid()` cho `QL01`, `NV01`, `NV02`), mô phỏng quyền mặc định Supabase trên schema `public` trước khi nạp SQL:
+Toàn bộ dữ liệu dưới đây chạy bằng **tài khoản giả (`QL01`, `NV01`, `NV02`)**, không đụng kho OPS (`zxnfhshnavbmvdthrmrd`), không dùng mật khẩu thật và đã xóa script/tệp chứa thông tin đăng nhập tạm ngay sau khi chạy xong.
 
-1. **Khởi tạo 1 luồng sạch & hàm bảo mật:** Cả **DB A** và **DB B** chạy sạch từ đầu; chỉ còn 1 hàm `public.capture_attendance` (9 tham số; hàm 6 tham số cũ từ `202609160002` đã bị xóa); `public.bootstrap_organization` tồn tại và chặn `anon`/`authenticated` (`permission denied`).
-2. **Chặn ghi trực tiếp `attendance_events`:** `NV01` (`authenticated`) gọi `INSERT INTO public.attendance_events` bị từ chối (`permission denied`).
-3. **Đi trễ ≤ 5 phút & giữ nguyên giờ gốc, không làm tròn:** Ca 4h có `check_in` trễ 4 phút (`starts_at + 4 phút`) và `check_out` sau giờ kết thúc ca → `capture_attendance` giữ nguyên giờ chấm gốc, tính đủ `regular_minutes = 240`, `overtime_minutes = 0`, `pending_minutes = 0`, và **không** tự tạo bản ghi `overtime_requests`.
-4. **Gửi yêu cầu OT đúng số phút thực tế (`submit_overtime_request`):**
-   - Xin vượt số phút ngoài ca thực tế (`150` > ~`90`) bị chặn (`OT_EXCEEDS_ACTUAL_EXTRA_MINUTES`).
-   - Xin hợp lệ (`60` phút) lưu `status = 'submitted'`, đặt `shifts.pending_minutes = 60` và giữ `overtime_minutes = 0` tới khi quản lý duyệt.
-   - Gửi trùng trên cùng ca bị chặn (`OT_REQUEST_ALREADY_EXISTS`).
-5. **Duyệt/từ chối OT, quên chấm ra & giữ giờ gốc:**
-   - Nhân viên tự duyệt OT bị chặn (`PERMISSION_DENIED_NOT_MANAGER`); quản lý duyệt 60p → `overtime_minutes = 60`, từ chối 45p → `overtime_minutes = 0`.
-   - Quên chấm ra bị `refresh_payroll_period` gắn `missing_check_out`, giữ `240p` vào `pending_minutes` (`confidence = 'pending'`, chặn khóa kỳ `PAYROLL_HAS_PENDING_ITEMS`).
-   - Sau khi giải trình được duyệt (`08:02+07 → 12:00+07`), ca nhận `238p` nhưng giờ check-in gốc trong `attendance_events` không bị sửa hay thêm lượt check-out giả.
-6. **Ca qua đêm, ranh giới UTC+7 & tách mục ngày lễ:**
-   - Chấm công qua nửa đêm (`22:00 — 02:00 (+1 ngày)`) và ca ngày lễ đầu tháng `00:30+07 → 04:30+07` (= ngày cuối tháng trước `17:30Z`) gom đúng vào kỳ hiện tại.
-   - `payroll_lines` tách riêng `regular_minutes`, `overtime_minutes`, `holiday_minutes = 240` với `holiday_amount = 0` (chưa tự đặt hệ số lễ).
-7. **Bất biến ca đã chấm, cô lập RLS & khóa kỳ:**
-   - Chặn sửa/xóa ca đã chấm (`PUNCHED_SHIFT_IMMUTABLE` / `PUNCHED_SHIFT_SCHEDULE_IMMUTABLE`); cô lập dữ liệu từng nhân viên qua RLS.
-   - Đối chiếu tiền thử nghiệm khớp số tính tay (`NV01`: `718p` thường + `60p` OT × `1.5` @ `25.000đ/h` = `336.667đ`; `NV02`: `240p` @ `7.800.000đ/tháng` = `150.000đ`).
-   - Sau `lock_payroll_period`: lưu `snapshot_rules` (`grace_full_shift_on_complete = true`, `holiday_multiplier = null`), khóa sửa dòng lương/bổ sung điều chỉnh/chấm công trong kỳ đã khóa.
+### T1–T2: Khởi tạo sạch, đăng nhập `employee-login` & phân quyền `admin-staff`
+- `QL01` được bootstrap qua `public.bootstrap_organization` cho tổ chức `MEEHOA TIME` và địa điểm `Meehoasg - Tiệm Hoa Tươi Bình Thạnh` (`10.7932193, 106.7037517`, bán kính `120m`, `grace_minutes = 5`, `rounding_minutes = 0`, `max_gps_accuracy_meters = 150`).
+- `employee-login` (`verify_jwt: false`) trả HTTP `401` (`INVALID_CREDENTIALS`) khi sai mật khẩu và HTTP `200` khi đúng mật khẩu.
+- `QL01` gọi Edge Function `admin-staff` (`action = 'create'`) tạo thành công `NV01` (`25.000đ/giờ`, `hourly`) và `NV02` (`30.000đ/giờ`, `hourly`), tự ghi nhận bảng `wage_histories`; `NV01` và `NV02` đều đăng nhập được qua `employee-login`.
+- `NV01` gọi `admin-staff` bị chặn với HTTP `403` (`MANAGER_REQUIRED`).
+
+### T3–T4: Chấm GPS qua RPC, đi trễ ≤ 5p, cảnh báo 20p OT, idempotency & bất biến ca
+- **Chặn GPS sai/yếu:** `NV01` gọi `capture_attendance('check_out')` ngoài vùng (`10.805, 106.715`) bị từ chối `OUTSIDE_GEOFENCE`; độ chính xác `220m` bị từ chối `GPS_ACCURACY_TOO_LOW`.
+- **Đi trễ 4p & ra muộn 20p trên ca 4h (`NV01` — Shift 1):** sau check-out hợp lệ trong vùng (`18m`), `capture_attendance` giữ nguyên giờ gốc, tính đủ `regular_minutes = 240`, `overtime_minutes = 0`, `pending_minutes = 0`, và **không** tự tạo yêu cầu tăng ca.
+- **Idempotency & chặn ghi trực tiếp:** gọi lại `capture_attendance` với cùng `idempotency_key` trả đúng bản ghi gốc, không tạo lượt trùng (`check_out` = `1` dòng; `NV02` check-in ca sống Shift 3 cũng không tạo trùng). Nhân viên gọi `INSERT` trực tiếp vào `attendance_events` bị từ chối.
+- **Gửi yêu cầu OT đúng số phút thực tế:** `NV01` xin `25` phút bị chặn `OT_EXCEEDS_ACTUAL_EXTRA_MINUTES`; xin đúng `20` phút (`submit_overtime_request`) được lưu ở trạng thái `submitted` (`pending_minutes = 20`); xin trùng bị chặn `OT_REQUEST_ALREADY_EXISTS`.
+- **Bất biến ca đã chấm & ca qua đêm/ngày lễ:** Quản lý sửa `starts_at` hoặc xóa ca đã có chấm công (Shift 3 của `NV02`) bị chặn bởi trigger (`PUNCHED_SHIFT_SCHEDULE_IMMUTABLE`, `PUNCHED_SHIFT_IMMUTABLE`). Ca qua đêm ngày lễ (`22:00+07 → 02:00+07`, `is_holiday = true`, `240` phút) của `NV02` giữ đúng 1 ca hoàn chỉnh; ca làm thêm `30` phút bị quản lý từ chối (`review_overtime(..., 'rejected')`) về `overtime_minutes = 0`, `pending_minutes = 0`.
+
+### T5: Quên chấm ra, chưa duyệt OT không cộng lương, giữ giờ gốc sau giải trình
+- Chạy `refresh_payroll_period(null)` tạo kỳ `2026-12-01` → `2026-12-31`, tự gắn ngoại lệ `missing_check_out` (`status = 'open'`) cho Shift 2 của `NV01` và giữ `240` phút vào `pending_minutes` (tổng `pending_minutes = 260`, `gross_amount = 100.000đ`, `confidence = 'pending'`).
+- Gọi `lock_payroll_period` lúc đang có pending bị chặn (`PAYROLL_HAS_PENDING_ITEMS`).
+- `NV01` gửi giải trình quên chấm ra và `QL01` duyệt qua `review_explanation` (`08:00+07 → 12:00+07`): ca chuyển `approved` với `regular_minutes = 240` trong khi giờ `check_in` gốc trong `attendance_events` vẫn giữ nguyên `08:02:00+07`.
+- Làm mới kỳ lương ngay lúc này xác nhận `NV01` lên `480` phút công thường (`200.000đ`), nhưng `20` phút tăng ca **chưa duyệt vẫn không cộng vào lương** (`overtime_minutes = 0`, `overtime_amount = 0`, `pending_minutes = 20`, `confidence = 'pending'`).
+
+### T6: Đối chiếu lương tay (VND), cô lập RLS & khóa kỳ bất biến
+Sau khi `QL01` duyệt `20` phút OT của Shift 1 (`review_overtime(..., 'approved', 20)`) và chạy `refresh_payroll_period`:
+
+| Mã NV | Đơn giá giờ | Công theo ca | OT đã duyệt (thử `1.5×`) | Công ngày lễ (`holiday_amount = 0`) | Tổng `gross_amount` (khớp tính tay) | `confidence` / `is_locked` |
+|---|---|---|---|---|---|---|
+| `NV01` | `25.000đ/giờ` | `480p` (`8h` = `200.000đ`) | `20p` (`12.500đ`) | `0p` (`0đ`) | **`212.500đ`** (`200.000 + 12.500`) | `ready` / `locked (true)` |
+| `NV02` | `30.000đ/giờ` | `480p` (`8h` = `240.000đ`) | `0p` (`0đ`, sau từ chối `30p`) | `240p` (`0đ`) | **`240.000đ`** | `ready` / `locked (true)` |
+| `QL01` | — | `0p` (`0đ`) | `0p` (`0đ`) | `0p` (`0đ`) | **`0đ`** | `ready` / `locked (true)` |
+
+- **Cô lập RLS qua PostgREST:** Đăng nhập bằng token `NV01` và `NV02` xác nhận mỗi người chỉ thấy đúng `1` dòng `payroll_lines` và `1` hồ sơ `profiles` của chính mình, chỉ thấy ca của mình (`2` ca của `NV01`, `3` ca của `NV02`), và bảng `audit_logs` trả `0` dòng cho nhân viên.
+- **Khóa kỳ & chụp snapshot:** `lock_payroll_period` khóa kỳ `2026-12-01..2026-12-31` thành `locked`; lưu `snapshot_payroll_type = 'hourly'`, `snapshot_rate = 25000` / `30000`, `snapshot_rules.ot_multiplier = 1.5`, `snapshot_rules.holiday_multiplier = null`, `snapshot_rules.grace_full_shift_on_complete = true`.
+- **Chặn mọi thay đổi sau khóa kỳ (đủ 5 chốt chặn):** thêm ca mới trong kỳ (`PAYROLL_PERIOD_LOCKED`), sửa ca trong kỳ (`PAYROLL_PERIOD_LOCKED`), chấm công `check_out` vào ca thuộc kỳ đã khóa (`PAYROLL_PERIOD_LOCKED`), sửa trực tiếp `payroll_lines` (`PAYROLL_LINE_LOCKED`), và chèn `payroll_adjustments` (`PAYROLL_LINE_LOCKED`) đều bị Postgres chặn thành công.
 
 ---
 
 ## 3. Chi tiết kịch bản nghiệm thu Vitest (`40/40 PASS`)
 
-- **`tests/time-engine.test.ts` (25/25 PASS):** bao gồm test đi trễ 4p đủ ca (`240p`), đi trễ 4p + về sớm 20p không hưởng ân hạn (`216p`), ca 4h + ra muộn 20p (`regularMinutes = 240`, `overtimeMinutes = 0`, `extraAfterShiftMinutes = 20`) và câu cảnh báo đúng từng chữ:
+- **`tests/time-engine.test.ts` (25/25 PASS):** gồm test đi trễ 4p đủ ca (`240p`), đi trễ 4p + về sớm 20p không hưởng ân hạn (`216p`), ca 4h + ra muộn 20p (`regularMinutes = 240`, `overtimeMinutes = 0`, `extraAfterShiftMinutes = 20`) và thông báo:
   `"Bạn làm thêm 20 phút so với ca đã xếp. Nếu được yêu cầu ở lại hoặc có tăng ca, hãy gửi yêu cầu tăng ca để quản lý duyệt."`
-- **`tests/data-service.test.ts` (6/6 PASS):** kiểm tra luồng service & chống rò rỉ dữ liệu.
-- **`tests/acceptance-scenarios.test.ts` (9/9 PASS, gồm `TC01–TC09`):**
-  - `TC09` kiểm chứng trọn vẹn kịch bản anh giao: ca `08:00–12:00`, vào `08:04` + ra `12:20` → giữ nguyên giờ gốc `08:04`/`12:20`, tính `4h` công thường (`100.000đ`), chặn gửi OT vượt quá `20` phút (`25` phút → lỗi `OT_EXCEEDS_ACTUAL_EXTRA_MINUTES`), cho gửi đúng `20` phút ở trạng thái chờ duyệt (không cộng vào lương trước khi duyệt), tách ca ngày lễ `240` phút vào `holiday_minutes` với `holiday_amount = 0`, và quên check-out chỉ tạo `missing_check_out` chờ xác nhận (không coi là nghỉ hoặc OT).
+- **`tests/data-service.test.ts` (6/6 PASS):** kiểm tra tầng dịch vụ & chống rò rỉ dữ liệu.
+- **`tests/acceptance-scenarios.test.ts` (9/9 PASS, `TC01–TC09`):** kiểm chứng các ca chuẩn, ca qua đêm, đi trễ 4p/ra muộn 20p, chặn xin OT vượt giờ thực tế, tách công ngày lễ và xử lý quên chấm ra.
