@@ -48,12 +48,49 @@ function normalizeEmployeeCode(value: string) {
   return value.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
 }
 
-function generatePassword() {
-  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
-  const bytes = new Uint8Array(10);
+function randomChar(charset: string): string {
+  const bytes = new Uint8Array(1);
   crypto.getRandomValues(bytes);
-  const suffix = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
-  return `Meehoa@${suffix}`;
+  return charset[bytes[0] % charset.length];
+}
+
+function generatePassword() {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghijkmnopqrstuvwxyz';
+  const digits = '23456789';
+  const all = `${upper}${lower}${digits}`;
+  const tail = Array.from({ length: 7 }, () => randomChar(all)).join('');
+  return `Meehoa@${randomChar(upper)}${randomChar(lower)}${randomChar(digits)}${tail}`;
+}
+
+const COMMON_WEAK_PASSWORDS = new Set([
+  '123456',
+  '12345678',
+  '123456789',
+  '1234567890',
+  'password',
+  'password123',
+  'qwerty',
+  'qwerty123',
+  'admin123',
+  'meehoa123',
+  'meehoasg',
+]);
+
+function validateCustomPassword(password: string, employeeCode: string, role: Role) {
+  const minLength = role === 'admin' ? 12 : 10;
+  const lowered = password.toLowerCase();
+  if (
+    password.length < minLength ||
+    !/[A-Z]/.test(password) ||
+    !/[a-z]/.test(password) ||
+    !/[0-9]/.test(password) ||
+    !/[^A-Za-z0-9]/.test(password) ||
+    COMMON_WEAK_PASSWORDS.has(lowered) ||
+    (employeeCode.length >= 2 && lowered.includes(employeeCode.toLowerCase()))
+  ) {
+    throw new Error('WEAK_OR_COMPROMISED_PASSWORD');
+  }
 }
 
 Deno.serve(async (req: Request) => {
@@ -116,7 +153,11 @@ Deno.serve(async (req: Request) => {
     if (existing) throw new Error('EMPLOYEE_CODE_ALREADY_EXISTS');
 
     const email = `${employeeCode.toLowerCase()}@auth.meehoasg.com`;
-    const temporaryPassword = staff.password?.trim() || generatePassword();
+    const customPassword = staff.password?.trim();
+    if (customPassword) {
+      validateCustomPassword(customPassword, employeeCode, staff.role);
+    }
+    const temporaryPassword = customPassword || generatePassword();
 
     const { data: createdUser, error: createUserError } = await admin.auth.admin.createUser({
       email,

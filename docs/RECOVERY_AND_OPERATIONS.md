@@ -1,9 +1,9 @@
 # MEEHOA TIME — Hướng dẫn Khôi phục, Thử nghiệm iPhone & Bàn giao Triển khai
 
 > **Kết luận trạng thái hiện tại:** **CHƯA SẴN SÀNG DEPLOY**  
-> 1. **Kho Supabase sạch (`MEEHOA TIME` / `kuawjxyzmbdnrrzbadob`):** **ĐÃ DỰNG, KHỚP LỊCH SỬ `8/8` & ĐẠT E2E BẰNG TÀI KHOẢN GIẢ** (`202609160001` → `202612090001`, `17/17` bảng bật RLS, 2 Edge Functions `ACTIVE`, kịch bản `T1–T6`, đối chiếu lương VND, khóa kỳ, `Duyệt đơn` rõ nghĩa và `Đổi ca` 2 chiều).  
+> 1. **Kho Supabase sạch (`MEEHOA TIME` / `kuawjxyzmbdnrrzbadob`):** **ĐÃ DỰNG, KHỚP LỊCH SỬ `9/9` & ĐẠT E2E BẰNG TÀI KHOẢN GIẢ** (`202609160001` → `202612090002`, `17/17` bảng bật RLS, 2 Edge Functions `ACTIVE` với `admin-staff` v2 siết mật khẩu, kịch bản `T1–T6`, đối chiếu lương VND, khóa kỳ, `Duyệt đơn` rõ nghĩa, `Đổi ca` 2 chiều và ma trận phân quyền 4 vai trò).  
 > 2. **iPhone Safari tại tiệm:** **Đã đạt phần ngoài vùng** (anh đã thử thực tế ngoài vùng `120m` và hệ thống báo **`Ngoài phạm vi`**); **CHƯA ĐẠT phần trong vùng `120m`** (chưa thử check-in → check-out → tải lại trên bản nối kho thật tại tiệm).  
-> 3. **Chính sách tiền công chưa chốt (3 mục):** Chủ tiệm đã chốt **lương theo giờ** cho luồng vận hành hiện tại; **3 mục hệ số ngày lễ, hệ số tăng ca (OT), cách trả phần phút lẻ sau duyệt OT** hiện chỉ dùng số thử nghiệm, cần chốt trước khi tính lương thật.  
+> 3. **Chính sách tiền công chưa chốt (3 mục):** Chủ tiệm đã chốt **lương theo giờ** cho luồng vận hành hiện tại; **3 mục ngày lễ, tăng ca (OT), cách trả phần phút lẻ sau duyệt OT** xem bảng chốt chi tiết kèm nguồn luật tại [GO_LIVE_AND_SECURITY_RUNBOOK.md](./GO_LIVE_AND_SECURITY_RUNBOOK.md).  
 > 4. **Phạm vi bảo toàn:** **Chưa thay đổi** DNS `meehoasg.com`, cài đặt GitHub Pages `chamcong.meehoasg.com`, nhánh `main` (`62cd2d5`), hay nhóm `meehoasgg` / kho OPS (`zxnfhshnavbmvdthrmrd`).
 
 ---
@@ -15,7 +15,7 @@
 | **Bản thử riêng nối kho sạch (dùng để test tại tiệm):** `https://meehoa-time-staging.meehoasg.workers.dev/` | Nối **trực tiếp** `meehoa-time-clean` (`kuawjxyzmbdnrrzbadob`, **không mock**) | Khóa **Cloudflare Access** (`MEEHOA Owner Only`, OTP qua `workjocelyn7@gmail.com`; truy cập chưa xác thực trả `HTTP/2 302`) | **Dùng bản này để anh thử trong vùng `120m` trên iPhone.** Đã xếp sẵn 4 ca giả cho `NVTEST` (`08/12–11/12`). |
 | **Bản xem thử HTTPS mock cũ:** `https://meehoa-time-preview.pages.dev/` | Chế độ mock (`VITE_MOCK_ACCEPTANCE=1`, chỉ lưu trong trình duyệt) | Cloudflare Pages (chỉ dữ liệu giả) | Chỉ dùng test giao diện offline/mock trước đây; **không dùng cho đợt kiểm thử nối kho lần này.** |
 | **Kho test nội bộ trên `kuawjxyzmbdnrrzbadob`** | Tổ chức E2E (`QL01`/`NV01`/`NV02`) đã khóa kỳ `2026-12-01..2026-12-31` | RLS chặt theo tổ chức | Giữ nguyên làm bằng chứng đối chiếu `T1–T6`. |
-| **Tổ chức thử iPhone trên `kuawjxyzmbdnrrzbadob`** | **`MEEHOA TIME - Thử nghiệm iPhone`** (`QLTEST`, `NVTEST` với 4 ca `08/12–11/12`, cùng nhóm tài khoản thử `NVLINH`, `NVMAI`, `NVAN` cho luồng Duyệt đơn/Đổi ca; kỳ `2026-12` đang mở) | RLS tách biệt hoàn toàn với `QL01` & OPS | Phục vụ test Safari iPhone tại tiệm và E2E duyệt/đổi ca ghi nhận vào Postgres thật. |
+| **Tổ chức thử iPhone trên `kuawjxyzmbdnrrzbadob`** | **`MEEHOA TIME - Thử nghiệm iPhone`** (`QLTEST`, `NVTEST` với 4 ca `08/12–11/12`, cùng nhóm tài khoản thử `QLADMIN`, `NVLINH`, `NVMAI`, `NVAN` cho luồng Duyệt đơn/Đổi ca/Phân quyền; kỳ `2026-12` đang mở) | RLS tách biệt hoàn toàn với `QL01` & OPS | Phục vụ test Safari iPhone tại tiệm và E2E duyệt/đổi ca/phân quyền ghi nhận vào Postgres thật. |
 
 ---
 
@@ -47,11 +47,11 @@
 
 ---
 
-## 4. Đối chiếu cấu trúc, lịch sử cài đặt `8/8` & lưu trữ mã nguồn
+## 4. Đối chiếu cấu trúc, lịch sử cài đặt `9/9` & lưu trữ mã nguồn
 
-- **Lưu trữ bản mã đã kiểm thử:** Toàn bộ mã nguồn, `8` file SQL migration và báo cáo nghiệm thu được lưu kiểm soát phiên bản trên nhánh **`fix/meehoa-time-recovery`** của repo `https://github.com/AlexT-tech98/meehoa-time` (chưa merge vào `main`).
-- **Đối chiếu lịch sử cài đặt để lần sau KHÔNG chạy lại 8 bước đã cài:**
-  - Bảng `supabase_migrations.schema_migrations` trên `kuawjxyzmbdnrrzbadob` đã được căn khớp **1:1** với tiền tố 8 file trong `supabase/migrations/`:
+- **Lưu trữ bản mã đã kiểm thử:** Toàn bộ mã nguồn, `9` file SQL migration, Edge Functions và bộ tài liệu vận hành/bảo mật/bảng chốt lương ([GO_LIVE_AND_SECURITY_RUNBOOK.md](./GO_LIVE_AND_SECURITY_RUNBOOK.md)) được lưu kiểm soát phiên bản trên nhánh **`fix/meehoa-time-recovery`** của repo `https://github.com/AlexT-tech98/meehoa-time` (chưa merge vào `main`).
+- **Đối chiếu lịch sử cài đặt để lần sau KHÔNG chạy lại 9 bước đã cài:**
+  - Bảng `supabase_migrations.schema_migrations` trên `kuawjxyzmbdnrrzbadob` đã được căn khớp **1:1** với tiền tố 9 file trong `supabase/migrations/`:
     1. `202609160001` — `202609160001_initial_schema`
     2. `202609160002` — `202609160002_functions`
     3. `202609160003` — `202609160003_v1_complete_schema`
@@ -60,8 +60,9 @@
     6. `202610020003` — `202610020003_exception_payable_review`
     7. `202612070001` — `202612070001_recovery_production_readiness`
     8. `202612090001` — `202612090001_approvals_and_shift_swap`
-  - **Cấu trúc đã đối chiếu:** `17/17` bảng `public` đã bật RLS (`relrowsecurity = true`, gồm bảng mới `public.shift_swap_requests`), view `public.payroll_fund_realtime` bật `{security_invoker=true}`, `5` trigger bảo vệ bất biến (`shifts` và `payroll_*`), `1` hàm `public.capture_attendance` duy nhất (9 tham số), `5` RPC mới/cập nhật (`confirm_exception_payable`, `list_swappable_shifts`, `request_shift_swap`, `respond_shift_swap`, `cancel_shift_swap`), `9` hàm nội bộ trong schema `private`, và 2 Edge Functions `ACTIVE` (`employee-login` `verify_jwt: false`, `admin-staff` `verify_jwt: true`).
-  - Nhờ khớp `version` 1:1, lần triển khai sau bằng `supabase db push` (hoặc tạo migration mới `> 202612090001` khi chốt 3 hệ số lương) sẽ nhận diện đủ `8/8` và **chỉ chạy phần bổ sung mới**, không chạy lại 8 bước đã cài.
+    9. `202612090002` — `202612090002_security_role_hardening`
+  - **Cấu trúc đã đối chiếu:** `17/17` bảng `public` đã bật RLS (`relrowsecurity = true`), thu hồi toàn bộ quyền `anon` trên `17` bảng + `payroll_fund_realtime`, thu hồi ghi trực tiếp cho `authenticated` trên các bảng ghi qua RPC, trigger `private.guard_profiles_mutation()` chặn `admin -> owner` và sửa lương ngoài `save_staff_compensation`, view `public.payroll_fund_realtime` bật `{security_invoker=true}`, `6` trigger bảo vệ (`shifts`, `payroll_*`, `profiles`), `1` hàm `public.capture_attendance` duy nhất (9 tham số), `5` RPC duyệt/đổi ca mới/cập nhật, `10` hàm nội bộ trong schema `private`, và 2 Edge Functions `ACTIVE` (`employee-login` `verify_jwt: false`, `admin-staff` v2 `verify_jwt: true`).
+  - Nhờ khớp `version` 1:1, lần triển khai sau bằng `supabase db push` (hoặc tạo migration mới `> 202612090002` khi chốt 3 hệ số lương) sẽ nhận diện đủ `9/9` và **chỉ chạy phần bổ sung mới**, không chạy lại 9 bước đã cài.
 
 ---
 
