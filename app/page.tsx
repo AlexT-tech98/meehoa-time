@@ -1,8 +1,9 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowLeftRight,
   Building2,
   CalendarDays,
   Check,
@@ -54,6 +55,11 @@ import {
   submitOvertimeRequest,
   fetchPendingApprovals,
   reviewApproval,
+  fetchSwappableShifts,
+  fetchMyShiftSwaps,
+  requestShiftSwap,
+  respondShiftSwap,
+  cancelShiftSwap,
   fetchCurrentPayrollPeriod,
   fetchPayrollLines,
   refreshPayrollPeriod,
@@ -69,6 +75,9 @@ import {
   DbPayrollPeriod,
   DbProfile,
   EmployeeExceptionItem,
+  ReviewApprovalOptions,
+  ShiftSwapRequestData,
+  SwappableShiftItem,
 } from '@/lib/data-service';
 
 // ==============================================================================
@@ -148,10 +157,104 @@ function localDateIso(d: Date): string {
 function formatShiftRange(startsAt: string, endsAt: string): string {
   const start = new Date(startsAt);
   const end = new Date(endsAt);
-  const sTime = start.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
-  const eTime = end.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
-  const overnight = localDateIso(end) !== localDateIso(start);
-  return overnight ? `${sTime} — ${eTime} (+1 ngày)` : `${sTime} — ${eTime}`;
+  const sTime = start.toLocaleTimeString('vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+  const eTime = end.toLocaleTimeString('vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+  const sDate = start.toLocaleDateString('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' });
+  const eDate = end.toLocaleDateString('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' });
+  return eDate !== sDate ? `${sTime} — ${eTime} (+1 ngày)` : `${sTime} — ${eTime}`;
+}
+
+function formatShiftSlotVn(startsAt: string, endsAt: string): string {
+  const start = new Date(startsAt);
+  const datePart = start.toLocaleDateString('vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    weekday: 'short',
+    day: '2-digit',
+    month: '2-digit',
+  });
+  return `${datePart} · ${formatShiftRange(startsAt, endsAt)}`;
+}
+
+function formatDurationVi(minutes: number): string {
+  const m = Math.max(0, Math.round(minutes));
+  if (m < 60) return `${m} phút`;
+  const h = Math.floor(m / 60);
+  const rem = m % 60;
+  return rem === 0 ? `${m} phút (${h}g)` : `${m} phút (${h}g${String(rem).padStart(2, '0')}p)`;
+}
+
+function formatDateTimeVi(iso?: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    hour: '2-digit',
+    minute: '2-digit',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour12: false,
+  });
+}
+
+function formatBusinessError(err: unknown, fallback: string): string {
+  const raw =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'object' && err !== null && 'message' in err
+        ? String((err as { message: unknown }).message)
+        : '';
+  const codeMap: Array<[string, string]> = [
+    [
+      'EXPLICIT_PAYABLE_CONFIRMATION_REQUIRED',
+      'Thiếu lượt chấm và chưa có giải trình: vui lòng nhập rõ số phút công xác nhận.',
+    ],
+    [
+      'EXPLICIT_PAYABLE_REQUIRED',
+      'Thiếu lượt chấm và chưa có giải trình: cần xác nhận rõ số phút công thực tế.',
+    ],
+    [
+      'EXCEEDS_SCHEDULED_SHIFT_MINUTES',
+      'Số phút công xác nhận không được vượt quá thời lượng ca theo lịch.',
+    ],
+    ['INVALID_PAYABLE_RANGE', 'Khoảng thời gian xác nhận giờ công không hợp lệ.'],
+    ['INVALID_SWAP_SHIFTS', 'Vui lòng chọn hai ca hợp lệ để hoán đổi.'],
+    ['REQUESTER_SHIFT_NOT_OWNED', 'Ca bạn chọn không còn thuộc về bạn.'],
+    ['CANNOT_SWAP_WITH_SELF', 'Chỉ có thể đổi ca với đồng nghiệp khác.'],
+    ['SHIFT_NOT_SWAPPABLE', 'Một trong hai ca không còn ở trạng thái lịch hợp lệ để đổi.'],
+    ['SHIFT_ALREADY_STARTED', 'Không thể đổi ca vì một trong hai ca đã bắt đầu.'],
+    ['SHIFT_ALREADY_PUNCHED', 'Không thể đổi ca vì một trong hai ca đã có lượt chấm công.'],
+    [
+      'SWAP_SCHEDULE_OVERLAP',
+      'Sau khi đổi sẽ bị trùng giờ với một ca khác (kể cả ca qua đêm).',
+    ],
+    ['DUPLICATE_SWAP_REQUEST', 'Đã có yêu cầu đổi cặp ca này đang chờ phản hồi.'],
+    ['ONLY_TARGET_CAN_RESPOND', 'Chỉ người được mời đổi ca mới có quyền đồng ý hoặc từ chối.'],
+    [
+      'SWAP_NOT_PENDING',
+      'Yêu cầu đổi ca này không còn ở trạng thái chờ (có thể ca đã đổi hoặc bị hủy).',
+    ],
+    ['SHIFT_OWNER_CHANGED', 'Người nhận ca của một trong hai ca đã thay đổi, yêu cầu không còn hiệu lực.'],
+    ['SHIFT_SCHEDULE_CHANGED', 'Khung giờ ca theo lịch đã thay đổi sau khi gửi yêu cầu.'],
+    ['ONLY_REQUESTER_CAN_CANCEL', 'Chỉ người gửi yêu cầu mới có quyền hủy yêu cầu đổi ca này.'],
+    ['PAYROLL_LOCKED', 'Kỳ lương đã khóa, không thể thay đổi giờ công.'],
+    ['ONLY_MANAGER', 'Chỉ quản lý mới có quyền thực hiện thao tác này.'],
+  ];
+  for (const [code, text] of codeMap) {
+    if (raw.includes(code)) return text;
+  }
+  return raw || fallback;
 }
 
 const SHOP_COORDINATES = { lat: 10.7932193, lng: 106.7037517 }; // Meehoasg - Tiệm Hoa Tươi Bình Thạnh
@@ -441,8 +544,11 @@ export default function Home() {
 
   const [scheduleGrid, setScheduleGrid] = useState<Record<string, string[]>>({});
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
+  const [swappableShifts, setSwappableShifts] = useState<SwappableShiftItem[]>([]);
+  const [shiftSwaps, setShiftSwaps] = useState<ShiftSwapRequestData[]>([]);
   const [currentPeriod, setCurrentPeriod] = useState<DbPayrollPeriod | null>(null);
   const [payrollLocked, setPayrollLocked] = useState(false);
+  const loadedUserIdRef = useRef<string | null>(null);
   const [payrollLines, setPayrollLines] = useState<DbPayrollLine[]>([]);
 
   const checkAuthAndLoad = useCallback(async () => {
@@ -477,6 +583,11 @@ export default function Home() {
         }
 
         const user = mapDbProfileToUser(prof, loc?.name);
+        const isNewUser = loadedUserIdRef.current !== user.id;
+        loadedUserIdRef.current = user.id;
+        if (isNewUser) {
+          setTab(user.role === 'owner' || user.role === 'admin' ? 'overview' : 'checkin');
+        }
         setActiveUser(user);
         setCurrentUserProfile(user);
 
@@ -506,20 +617,20 @@ export default function Home() {
               createdAt: h.created_at.slice(0, 10),
             })),
           );
-          setTab('overview');
         } else {
           setStaffList([user]);
           const period = await fetchCurrentPayrollPeriod(prof.organization_id);
           setCurrentPeriod(period);
           setPayrollLocked(period?.status === 'locked' || period?.status === 'paid');
           if (period) setPayrollLines(await fetchPayrollLines(period.id));
-          setTab('checkin');
         }
       } else {
+        loadedUserIdRef.current = null;
         setActiveUser(null);
         setCurrentUserProfile(null);
       }
     } else {
+      loadedUserIdRef.current = null;
       setActiveUser(null);
       setCurrentUserProfile(null);
     }
@@ -538,10 +649,12 @@ export default function Home() {
     const client = supabase;
     if (isMockAcceptanceEnabled() || !hasSupabase || !client) return;
 
-    const { data: authSub } = client.auth.onAuthStateChange((_event, session) => {
+    const { data: authSub } = client.auth.onAuthStateChange((event, session) => {
+      if (event === 'TOKEN_REFRESHED') return;
       if (session?.user) {
         void checkAuthAndLoad();
       } else {
+        loadedUserIdRef.current = null;
         setActiveUser(null);
         setCurrentUserProfile(null);
       }
@@ -553,50 +666,83 @@ export default function Home() {
     };
   }, [checkAuthAndLoad]);
 
-  // Load shifts into scheduleGrid from Supabase when week or staff changes
+  // Load shifts + swappable shifts + swap requests into state
+  const refreshScheduleAndSwaps = useCallback(async () => {
+    const orgId = activeUser?.organizationId;
+    if (!orgId || staffList.length === 0) return;
+
+    const rangeStart = `${weekDays[0].iso}T00:00:00+07:00`;
+    const rangeEnd = `${weekDays[6].iso}T23:59:59+07:00`;
+    const swapFromIso = new Date(
+      Math.min(Date.now() - 86_400_000, new Date(rangeStart).getTime()),
+    ).toISOString();
+    const swapToIso = new Date(
+      Math.max(Date.now() + 45 * 86_400_000, new Date(rangeEnd).getTime()),
+    ).toISOString();
+
+    const [shifts, nextSwappable, nextSwaps] = await Promise.all([
+      fetchShiftsForRange(orgId, rangeStart, rangeEnd),
+      fetchSwappableShifts(swapFromIso, swapToIso),
+      fetchMyShiftSwaps(orgId),
+    ]);
+
+    const newGrid: Record<string, string[]> = {};
+    for (const m of staffList) {
+      newGrid[m.name] = Array(7).fill('OFF');
+    }
+
+    for (const s of shifts) {
+      const member = staffList.find((m) => m.id === s.employee_id);
+      if (!member) continue;
+      const shiftStart = new Date(s.starts_at);
+      const shiftEnd = new Date(s.ends_at);
+      const shiftIso = shiftStart.toLocaleDateString('en-CA', {
+        timeZone: 'Asia/Ho_Chi_Minh',
+      });
+      const dayIdx = weekDays.findIndex((d) => d.iso === shiftIso);
+      if (dayIdx >= 0 && dayIdx < 7) {
+        const sTime = shiftStart.toLocaleTimeString('vi-VN', {
+          timeZone: 'Asia/Ho_Chi_Minh',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        });
+        const eTime = shiftEnd.toLocaleTimeString('vi-VN', {
+          timeZone: 'Asia/Ho_Chi_Minh',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        });
+        newGrid[member.name][dayIdx] = `${sTime}–${eTime}`;
+      }
+    }
+
+    setScheduleGrid(newGrid);
+    setSwappableShifts(nextSwappable);
+    setShiftSwaps(nextSwaps);
+  }, [activeUser?.organizationId, staffList, weekDays]);
+
   useEffect(() => {
     let isCancelled = false;
     if (!activeUser?.organizationId || staffList.length === 0) return;
 
-    async function loadShifts() {
-      const rangeStart = `${weekDays[0].iso}T00:00:00+07:00`;
-      const rangeEnd = `${weekDays[6].iso}T23:59:59+07:00`;
-      const shifts = await fetchShiftsForRange(activeUser!.organizationId!, rangeStart, rangeEnd);
+    void (async () => {
       if (isCancelled) return;
+      await refreshScheduleAndSwaps();
+    })();
 
-      const newGrid: Record<string, string[]> = {};
-      for (const m of staffList) {
-        newGrid[m.name] = Array(7).fill('OFF');
-      }
-
-      for (const s of shifts) {
-        const member = staffList.find((m) => m.id === s.employee_id);
-        if (!member) continue;
-        const shiftStart = new Date(s.starts_at);
-        const shiftEnd = new Date(s.ends_at);
-        const shiftIso = localDateIso(shiftStart);
-        const dayIdx = weekDays.findIndex((d) => d.iso === shiftIso);
-        if (dayIdx >= 0 && dayIdx < 7) {
-          const sH = String(shiftStart.getHours()).padStart(2, '0');
-          const sM = String(shiftStart.getMinutes()).padStart(2, '0');
-          const eH = String(shiftEnd.getHours()).padStart(2, '0');
-          const eM = String(shiftEnd.getMinutes()).padStart(2, '0');
-          newGrid[member.name][dayIdx] = `${sH}:${sM}–${eH}:${eM}`;
-        }
-      }
-      setScheduleGrid(newGrid);
-    }
-
-    void loadShifts();
     return () => {
       isCancelled = true;
     };
-  }, [activeUser?.organizationId, staffList, weekDays]);
+  }, [activeUser?.organizationId, staffList, weekDays, refreshScheduleAndSwaps]);
 
   // Realtime subscription for live business sync
   useEffect(() => {
     const client = supabase;
     if (isMockAcceptanceEnabled() || !hasSupabase || !client || !activeUser?.organizationId) return;
+
+    const orgId = activeUser.organizationId;
+    const isMgr = activeUser.role === 'owner' || activeUser.role === 'admin';
 
     const channel = client
       .channel('meehoa-live-sync')
@@ -605,13 +751,43 @@ export default function Home() {
         { event: '*', schema: 'public', table: 'attendance_events' },
         () => {
           setToast('Có lượt chấm công mới ghi nhận');
+          if (isMgr) void fetchPendingApprovals(orgId).then(setApprovals);
+          void refreshScheduleAndSwaps();
         },
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'overtime_requests' },
         () => {
-          void fetchPendingApprovals(activeUser.organizationId!).then(setApprovals);
+          if (isMgr) void fetchPendingApprovals(orgId).then(setApprovals);
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'attendance_exceptions' },
+        () => {
+          if (isMgr) void fetchPendingApprovals(orgId).then(setApprovals);
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'explanations' },
+        () => {
+          if (isMgr) void fetchPendingApprovals(orgId).then(setApprovals);
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'shifts' },
+        () => {
+          void refreshScheduleAndSwaps();
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'shift_swap_requests' },
+        () => {
+          void refreshScheduleAndSwaps();
         },
       )
       .subscribe();
@@ -619,7 +795,7 @@ export default function Home() {
     return () => {
       void client.removeChannel(channel);
     };
-  }, [activeUser?.organizationId]);
+  }, [activeUser?.organizationId, activeUser?.role, refreshScheduleAndSwaps]);
 
   // Auto clear toast
   useEffect(() => {
@@ -635,6 +811,9 @@ export default function Home() {
     : payrollLines.filter((line) => line.employee_id === activeUser?.id);
 
   const pendingApprovalsCount = approvals.filter((a) => a.status === 'pending').length;
+  const incomingSwapCount = shiftSwaps.filter(
+    (s) => s.target_employee_id === activeUser?.id && s.status === 'pending',
+  ).length;
   const pendingAmount = visiblePayrollLines.reduce(
     (sum, line) => sum + Number(line.pending_amount || 0),
     0,
@@ -644,18 +823,30 @@ export default function Home() {
     0,
   );
 
-  const handleDecideApproval = async (id: string, approved: boolean) => {
+  const handleDecideApproval = async (
+    id: string,
+    approved: boolean,
+    options?: ReviewApprovalOptions,
+  ) => {
     if (!activeUser?.organizationId) return;
     const item = approvals.find((a) => a.id === id);
     if (!item) return;
 
     try {
-      await reviewApproval(item, approved, activeUser.id, activeUser.organizationId);
-      setToast(
-        approved
-          ? 'Đã duyệt và cập nhật Payable vào quỹ lương'
-          : 'Đã từ chối yêu cầu, giữ nguyên lịch chuẩn',
-      );
+      await reviewApproval(item, approved, activeUser.id, activeUser.organizationId, options);
+      if (!approved) {
+        setToast('Đã từ chối yêu cầu, giữ nguyên giờ chấm gốc và lịch chuẩn.');
+      } else if (item.kind === 'overtime') {
+        const mins = options?.approvedMinutes ?? item.proposedMinutes ?? 0;
+        setToast(`Đã duyệt ${mins} phút tăng ca (giờ chấm gốc giữ nguyên).`);
+      } else {
+        const mins = options?.confirmedMinutes ?? item.proposedMinutes;
+        setToast(
+          mins !== undefined
+            ? `Đã xác nhận ${formatDurationVi(mins)} giờ công từ dữ liệu thực tế.`
+            : 'Đã xác nhận ngoại lệ chấm công, giờ chấm gốc giữ nguyên.',
+        );
+      }
       const updated = await fetchPendingApprovals(activeUser.organizationId);
       setApprovals(updated);
       const period = await refreshPayrollPeriod();
@@ -663,8 +854,56 @@ export default function Home() {
       setPayrollLocked(period?.status === 'locked' || period?.status === 'paid');
       if (period) setPayrollLines(await fetchPayrollLines(period.id));
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Lỗi xử lý duyệt';
-      setToast('Lỗi duyệt: ' + msg);
+      setToast('Lỗi duyệt: ' + formatBusinessError(err, 'Không thể xử lý yêu cầu duyệt'));
+    }
+  };
+
+  const handleRequestShiftSwap = async (input: {
+    requesterShiftId: string;
+    targetShiftId: string;
+    note?: string;
+  }) => {
+    try {
+      await requestShiftSwap(input);
+      await refreshScheduleAndSwaps();
+      setToast('Đã gửi yêu cầu đổi ca cho đồng nghiệp. Lịch chỉ đổi khi người nhận đồng ý.');
+    } catch (err: unknown) {
+      setToast(formatBusinessError(err, 'Không thể gửi yêu cầu đổi ca'));
+      throw err;
+    }
+  };
+
+  const handleRespondShiftSwap = async (input: {
+    swapId: string;
+    decision: 'accepted' | 'rejected';
+    note?: string;
+  }) => {
+    try {
+      await respondShiftSwap(input);
+      await refreshScheduleAndSwaps();
+      setToast(
+        input.decision === 'accepted'
+          ? 'Đã đồng ý đổi ca — lịch làm của hai nhân viên đã hoán đổi.'
+          : 'Đã từ chối yêu cầu đổi ca — giữ nguyên lịch làm việc.',
+      );
+    } catch (err: unknown) {
+      const msg = formatBusinessError(err, 'Không thể phản hồi yêu cầu đổi ca');
+      setToast(msg);
+      await refreshScheduleAndSwaps();
+      throw err;
+    }
+  };
+
+  const handleCancelShiftSwap = async (input: { swapId: string; note?: string }) => {
+    try {
+      await cancelShiftSwap(input);
+      await refreshScheduleAndSwaps();
+      setToast('Đã hủy yêu cầu đổi ca — giữ nguyên lịch làm việc.');
+    } catch (err: unknown) {
+      const msg = formatBusinessError(err, 'Không thể hủy yêu cầu đổi ca');
+      setToast(msg);
+      await refreshScheduleAndSwaps();
+      throw err;
     }
   };
 
@@ -744,6 +983,7 @@ export default function Home() {
           ? `Đã lưu lịch (${preservedCount} ca đã chấm công được giữ nguyên)`
           : `Đã lưu ${shiftsToInsert.length} ca làm việc vào Supabase`,
       );
+      await refreshScheduleAndSwaps();
     } catch (err: unknown) {
       console.error('Failed to save shifts:', err);
       const msg = err instanceof Error ? err.message : 'Lỗi khi lưu ca';
@@ -857,7 +1097,7 @@ export default function Home() {
         activeUser?.role === 'owner' || activeUser?.role === 'admin';
       return [
         ['overview', 'Tổng quan', LayoutDashboard, isManager],
-        ['schedule', 'Xếp lịch', CalendarDays, true],
+        ['schedule', 'Lịch làm', CalendarDays, true],
         ['approvals', 'Duyệt đơn', ShieldCheck, isManager],
         ['payroll', 'Bảng lương', CircleDollarSign, true],
         ['checkin', 'Chấm công GPS', MapPin, true],
@@ -908,6 +1148,8 @@ export default function Home() {
       <LoginScreen
         storeName={shopSettings.storeName}
         onLoginSuccess={(user) => {
+          loadedUserIdRef.current = user.id;
+          setTab(user.role === 'owner' || user.role === 'admin' ? 'overview' : 'checkin');
           setActiveUser(user);
           setCurrentUserProfile(user);
           void checkAuthAndLoad();
@@ -959,6 +1201,11 @@ export default function Home() {
                 {id === 'approvals' && pendingApprovalsCount > 0 && (
                   <span className="grid size-5 place-items-center rounded-full bg-amber-500 text-[10px] font-bold text-white">
                     {pendingApprovalsCount}
+                  </span>
+                )}
+                {id === 'schedule' && incomingSwapCount > 0 && (
+                  <span className="grid size-5 place-items-center rounded-full bg-emerald-600 text-[10px] font-bold text-white">
+                    {incomingSwapCount}
                   </span>
                 )}
               </button>
@@ -1042,6 +1289,12 @@ export default function Home() {
             setGrid={setScheduleGrid}
             staff={staffList}
             isManager={isManager}
+            activeUser={activeUser}
+            swappableShifts={swappableShifts}
+            shiftSwaps={shiftSwaps}
+            onRequestSwap={handleRequestShiftSwap}
+            onRespondSwap={handleRespondShiftSwap}
+            onCancelSwap={handleCancelShiftSwap}
             onSaved={handleSaveSchedule}
           />
         )}
@@ -1138,6 +1391,11 @@ export default function Home() {
                 {id === 'approvals' && pendingApprovalsCount > 0 && (
                   <span className="absolute -right-2 -top-1 grid size-3.5 place-items-center rounded-full bg-amber-500 text-[8px] font-bold text-white">
                     {pendingApprovalsCount}
+                  </span>
+                )}
+                {id === 'schedule' && incomingSwapCount > 0 && (
+                  <span className="absolute -right-2 -top-1 grid size-3.5 place-items-center rounded-full bg-emerald-600 text-[8px] font-bold text-white">
+                    {incomingSwapCount}
                   </span>
                 )}
               </div>
@@ -1410,6 +1668,54 @@ function OverviewTab({
   );
 }
 
+function SwapComparisonBox({
+  before,
+  after,
+}: {
+  before: ShiftSwapRequestData['before_schedule'];
+  after: ShiftSwapRequestData['after_schedule'];
+}) {
+  const columns = [
+    { title: 'Lịch TRƯỚC khi đổi', side: before, accent: 'bg-muted/50 border-border' },
+    {
+      title: 'Lịch SAU khi đổi (nếu đồng ý)',
+      side: after,
+      accent: 'bg-emerald-50/70 border-emerald-200',
+    },
+  ];
+  return (
+    <div className="mt-3 grid gap-2.5 sm:grid-cols-2">
+      {columns.map((col) => (
+        <div key={col.title} className={`rounded-2xl border p-3 text-xs ${col.accent}`}>
+          <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+            {col.title}
+          </p>
+          <div className="mt-2 space-y-1.5">
+            <div className="flex flex-wrap items-baseline justify-between gap-1">
+              <span className="font-bold text-foreground">
+                {col.side.requester.full_name}
+                {col.side.requester.employee_code ? ` (${col.side.requester.employee_code})` : ''}
+              </span>
+              <span className="font-semibold text-primary">
+                {formatShiftSlotVn(col.side.requester.starts_at, col.side.requester.ends_at)}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-baseline justify-between gap-1">
+              <span className="font-bold text-foreground">
+                {col.side.target.full_name}
+                {col.side.target.employee_code ? ` (${col.side.target.employee_code})` : ''}
+              </span>
+              <span className="font-semibold text-primary">
+                {formatShiftSlotVn(col.side.target.starts_at, col.side.target.ends_at)}
+              </span>
+            </div>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function ScheduleTab({
   weekDays,
   currentOffset,
@@ -1418,6 +1724,12 @@ function ScheduleTab({
   setGrid,
   staff: _staff,
   isManager,
+  activeUser,
+  swappableShifts,
+  shiftSwaps,
+  onRequestSwap,
+  onRespondSwap,
+  onCancelSwap,
   onSaved,
 }: {
   weekDays: ReturnType<typeof getWeekDays>;
@@ -1427,6 +1739,20 @@ function ScheduleTab({
   setGrid: React.Dispatch<React.SetStateAction<Record<string, string[]>>>;
   staff: UserProfile[];
   isManager: boolean;
+  activeUser: UserProfile;
+  swappableShifts: SwappableShiftItem[];
+  shiftSwaps: ShiftSwapRequestData[];
+  onRequestSwap: (input: {
+    requesterShiftId: string;
+    targetShiftId: string;
+    note?: string;
+  }) => Promise<void>;
+  onRespondSwap: (input: {
+    swapId: string;
+    decision: 'accepted' | 'rejected';
+    note?: string;
+  }) => Promise<void>;
+  onCancelSwap: (input: { swapId: string; note?: string }) => Promise<void>;
   onSaved: () => void;
 }) {
   const [editing, setEditing] = useState<{
@@ -1436,6 +1762,108 @@ function ScheduleTab({
   const [draftShift, setDraftShift] = useState('');
   const [importCsvModal, setImportCsvModal] = useState(false);
   const [csvText, setCsvText] = useState('');
+  const [swapModalOpen, setSwapModalOpen] = useState(false);
+  const [selectedMyShiftId, setSelectedMyShiftId] = useState('');
+  const [selectedPeerShiftId, setSelectedPeerShiftId] = useState('');
+  const [swapNote, setSwapNote] = useState('');
+  const [swapSubmitting, setSwapSubmitting] = useState(false);
+  const [swapError, setSwapError] = useState('');
+  const [busySwapId, setBusySwapId] = useState<string | null>(null);
+
+  const mySwappableShifts = useMemo(
+    () => swappableShifts.filter((s) => s.employee_id === activeUser.id),
+    [swappableShifts, activeUser.id],
+  );
+  const peerSwappableShifts = useMemo(
+    () => swappableShifts.filter((s) => s.employee_id !== activeUser.id),
+    [swappableShifts, activeUser.id],
+  );
+  const selectedMyShift = useMemo(
+    () => mySwappableShifts.find((s) => s.shift_id === selectedMyShiftId) ?? null,
+    [mySwappableShifts, selectedMyShiftId],
+  );
+  const selectedPeerShift = useMemo(
+    () => peerSwappableShifts.find((s) => s.shift_id === selectedPeerShiftId) ?? null,
+    [peerSwappableShifts, selectedPeerShiftId],
+  );
+
+  const incomingSwaps = useMemo(
+    () =>
+      shiftSwaps.filter(
+        (s) => s.target_employee_id === activeUser.id && s.status === 'pending',
+      ),
+    [shiftSwaps, activeUser.id],
+  );
+  const outgoingSwaps = useMemo(
+    () =>
+      shiftSwaps.filter(
+        (s) => s.requester_employee_id === activeUser.id && s.status === 'pending',
+      ),
+    [shiftSwaps, activeUser.id],
+  );
+  const historySwaps = useMemo(
+    () => shiftSwaps.filter((s) => s.status !== 'pending'),
+    [shiftSwaps],
+  );
+
+  const openSwapModal = () => {
+    setSwapError('');
+    setSwapNote('');
+    setSelectedMyShiftId(mySwappableShifts[0]?.shift_id || '');
+    setSelectedPeerShiftId(peerSwappableShifts[0]?.shift_id || '');
+    setSwapModalOpen(true);
+  };
+
+  const handleSubmitSwap = async () => {
+    if (!selectedMyShiftId || !selectedPeerShiftId) {
+      setSwapError('Vui lòng chọn cả ca của bạn và ca của đồng nghiệp để hoán đổi.');
+      return;
+    }
+    setSwapSubmitting(true);
+    setSwapError('');
+    try {
+      await onRequestSwap({
+        requesterShiftId: selectedMyShiftId,
+        targetShiftId: selectedPeerShiftId,
+        note: swapNote.trim() || undefined,
+      });
+      setSwapModalOpen(false);
+    } catch (err: unknown) {
+      setSwapError(formatBusinessError(err, 'Không thể gửi yêu cầu đổi ca'));
+    } finally {
+      setSwapSubmitting(false);
+    }
+  };
+
+  const handleSwapDecision = async (swapId: string, decision: 'accepted' | 'rejected') => {
+    setBusySwapId(swapId);
+    try {
+      await onRespondSwap({ swapId, decision });
+    } catch {
+      // Toast already surfaced by Home handler
+    } finally {
+      setBusySwapId(null);
+    }
+  };
+
+  const handleSwapCancel = async (swapId: string) => {
+    setBusySwapId(swapId);
+    try {
+      await onCancelSwap({ swapId });
+    } catch {
+      // Toast already surfaced by Home handler
+    } finally {
+      setBusySwapId(null);
+    }
+  };
+
+  const resolveResponderLabel = (swap: ShiftSwapRequestData): string => {
+    const req = swap.before_schedule.requester;
+    const tgt = swap.before_schedule.target;
+    if (swap.responded_by === tgt.employee_id) return `${tgt.full_name} (${tgt.employee_code})`;
+    if (swap.responded_by === req.employee_id) return `${req.full_name} (${req.employee_code})`;
+    return swap.status === 'cancelled' ? req.full_name : tgt.full_name;
+  };
 
   const standardPresets = [
     { label: 'Sáng (08:00–12:00)', val: '08:00–12:00' },
@@ -1526,39 +1954,56 @@ function ScheduleTab({
             </button>
           </div>
 
-          {isManager && (
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setImportCsvModal(true)}
-                className="flex items-center gap-1.5 rounded-xl border bg-background px-3 py-2 text-xs font-bold hover:bg-muted transition"
-                aria-label="Nhập lịch từ file CSV"
-              >
-                <FileSpreadsheet className="size-3.5" />
-                <span className="hidden sm:inline">Import CSV</span>
-              </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={openSwapModal}
+              className="flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100 transition"
+              aria-label="Mở hộp thoại đổi ca hai chiều"
+            >
+              <ArrowLeftRight className="size-3.5" />
+              Đổi ca
+              {incomingSwaps.length > 0 && (
+                <span className="grid size-4 place-items-center rounded-full bg-emerald-600 text-[10px] text-white">
+                  {incomingSwaps.length}
+                </span>
+              )}
+            </button>
 
-              <button
-                type="button"
-                onClick={onSaved}
-                className="flex items-center gap-1.5 rounded-xl border bg-background px-3 py-2 text-xs font-bold hover:bg-muted transition"
-                aria-label="Sao chép tuần trước"
-              >
-                <Copy className="size-3.5" />
-                <span className="hidden sm:inline">Sao chép tuần trước</span>
-              </button>
+            {isManager && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setImportCsvModal(true)}
+                  className="flex items-center gap-1.5 rounded-xl border bg-background px-3 py-2 text-xs font-bold hover:bg-muted transition"
+                  aria-label="Nhập lịch từ file CSV"
+                >
+                  <FileSpreadsheet className="size-3.5" />
+                  <span className="hidden sm:inline">Import CSV</span>
+                </button>
 
-              <button
-                type="button"
-                onClick={onSaved}
-                className="flex items-center gap-1.5 rounded-xl bg-primary px-4 py-2 text-xs font-bold text-primary-foreground shadow-xs hover:opacity-95 transition"
-                aria-label="Lưu bảng lịch"
-              >
-                <Save className="size-3.5" />
-                Lưu lịch
-              </button>
-            </div>
-          )}
+                <button
+                  type="button"
+                  onClick={onSaved}
+                  className="flex items-center gap-1.5 rounded-xl border bg-background px-3 py-2 text-xs font-bold hover:bg-muted transition"
+                  aria-label="Sao chép tuần trước"
+                >
+                  <Copy className="size-3.5" />
+                  <span className="hidden sm:inline">Sao chép tuần trước</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onSaved}
+                  className="flex items-center gap-1.5 rounded-xl bg-primary px-4 py-2 text-xs font-bold text-primary-foreground shadow-xs hover:opacity-95 transition"
+                  aria-label="Lưu bảng lịch"
+                >
+                  <Save className="size-3.5" />
+                  Lưu lịch
+                </button>
+              </>
+            )}
+          </div>
         </div>
       </section>
 
@@ -1667,6 +2112,333 @@ function ScheduleTab({
           </tbody>
         </table>
       </section>
+
+      <section
+        aria-label="Đổi ca trực tiếp giữa 2 nhân viên"
+        className="mt-5 rounded-[24px] border bg-card p-4 sm:p-6 shadow-2xs"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <p className="eyebrow">Trong Lịch làm · Không qua quản lý</p>
+            <h2 className="mt-1 text-lg font-bold">Đổi ca (hoán đổi 2 chiều)</h2>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Hai nhân viên hoán đổi hai ca đã xếp cho nhau. Lịch chỉ thay đổi khi người được mời
+              đồng ý; không hỗ trợ làm thay 1 chiều và đơn đổi ca không gửi sang màn hình Duyệt đơn.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={openSwapModal}
+            className="flex items-center gap-1.5 rounded-xl bg-primary px-3.5 py-2 text-xs font-bold text-primary-foreground shadow-xs hover:opacity-95 transition"
+          >
+            <ArrowLeftRight className="size-3.5" />
+            Gửi yêu cầu đổi ca
+          </button>
+        </div>
+
+        {incomingSwaps.length === 0 && outgoingSwaps.length === 0 && historySwaps.length === 0 ? (
+          <div className="mt-4 rounded-2xl border border-dashed bg-muted/30 p-4 text-xs text-muted-foreground">
+            Chưa có yêu cầu đổi ca nào. Bấm &quot;Đổi ca&quot; để chọn 1 ca của bạn và 1 ca của đồng
+            nghiệp muốn hoán đổi.
+          </div>
+        ) : (
+          <div className="mt-4 space-y-4">
+            {incomingSwaps.length > 0 && (
+              <div className="space-y-3">
+                <p className="text-xs font-bold text-emerald-900">
+                  Chờ bạn phản hồi ({incomingSwaps.length})
+                </p>
+                {incomingSwaps.map((swap) => (
+                  <div
+                    key={swap.id}
+                    className="rounded-2xl border border-emerald-200 bg-emerald-50/30 p-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-sm font-bold text-foreground">
+                        {swap.before_schedule.requester.full_name} mời bạn đổi ca
+                      </p>
+                      <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[10px] font-bold text-amber-800">
+                        Chờ bạn đồng ý · Lịch giữ nguyên
+                      </span>
+                    </div>
+                    {swap.note && (
+                      <p className="mt-1.5 text-xs text-muted-foreground">
+                        Lời nhắn: <span className="text-foreground">{swap.note}</span>
+                      </p>
+                    )}
+
+                    <SwapComparisonBox before={swap.before_schedule} after={swap.after_schedule} />
+
+                    <p className="mt-2.5 text-[11px] text-muted-foreground">
+                      Khi bấm Đồng ý, hệ thống kiểm tra lại cả hai ca còn đúng người, chưa bắt đầu,
+                      chưa chấm công và không trùng lịch (kể cả ca qua đêm).
+                    </p>
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={busySwapId === swap.id}
+                        onClick={() => handleSwapDecision(swap.id, 'accepted')}
+                        className="flex min-w-[140px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-primary px-4 py-2.5 text-xs font-bold text-primary-foreground shadow-xs hover:opacity-95 disabled:opacity-50 transition"
+                      >
+                        <Check className="size-4" />
+                        Đồng ý đổi ca
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busySwapId === swap.id}
+                        onClick={() => handleSwapDecision(swap.id, 'rejected')}
+                        className="flex min-w-[110px] flex-1 items-center justify-center gap-1.5 rounded-xl border bg-background px-4 py-2.5 text-xs font-bold hover:bg-muted disabled:opacity-50 transition"
+                      >
+                        <X className="size-4" />
+                        Từ chối
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {outgoingSwaps.length > 0 && (
+              <div className="space-y-3">
+                <p className="text-xs font-bold text-foreground">
+                  Bạn đã gửi ({outgoingSwaps.length})
+                </p>
+                {outgoingSwaps.map((swap) => (
+                  <div key={swap.id} className="rounded-2xl border bg-background p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-sm font-bold text-foreground">
+                        Đổi ca với {swap.before_schedule.target.full_name}
+                      </p>
+                      <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-[10px] font-bold text-amber-800 border border-amber-200">
+                        Đang chờ phản hồi · Lịch giữ nguyên
+                      </span>
+                    </div>
+                    {swap.note && (
+                      <p className="mt-1.5 text-xs text-muted-foreground">Lời nhắn: {swap.note}</p>
+                    )}
+
+                    <SwapComparisonBox before={swap.before_schedule} after={swap.after_schedule} />
+
+                    <div className="mt-3 flex justify-end">
+                      <button
+                        type="button"
+                        disabled={busySwapId === swap.id}
+                        onClick={() => handleSwapCancel(swap.id)}
+                        className="flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold text-rose-700 hover:bg-rose-50 disabled:opacity-50 transition"
+                      >
+                        <X className="size-3.5" />
+                        Hủy yêu cầu
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {historySwaps.length > 0 && (
+              <div className="space-y-3">
+                <p className="text-xs font-bold text-muted-foreground">
+                  Lịch sử đổi ca ({historySwaps.length})
+                </p>
+                {historySwaps.slice(0, 6).map((swap) => (
+                  <div key={swap.id} className="rounded-2xl border bg-muted/20 p-4 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="font-bold text-foreground">
+                        {swap.before_schedule.requester.full_name} ↔{' '}
+                        {swap.before_schedule.target.full_name}
+                      </p>
+                      <span
+                        className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
+                          swap.status === 'accepted'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : swap.status === 'rejected'
+                              ? 'bg-rose-100 text-rose-800'
+                              : 'bg-slate-200 text-slate-700'
+                        }`}
+                      >
+                        {swap.status === 'accepted'
+                          ? 'Đã đổi'
+                          : swap.status === 'rejected'
+                            ? 'Đã từ chối'
+                            : 'Đã hủy'}
+                      </span>
+                    </div>
+                    <SwapComparisonBox before={swap.before_schedule} after={swap.after_schedule} />
+                    <p className="mt-2 text-[11px] text-muted-foreground">
+                      {swap.status === 'accepted'
+                        ? 'Người đồng ý'
+                        : swap.status === 'rejected'
+                          ? 'Người từ chối'
+                          : 'Người hủy'}
+                      : <span className="font-semibold text-foreground">{resolveResponderLabel(swap)}</span> ·{' '}
+                      Thời điểm: {formatDateTimeVi(swap.executed_at ?? swap.responded_at)}
+                      {swap.response_note ? ` · ${swap.response_note}` : ''}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {swapModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 p-0 sm:items-center sm:p-4 backdrop-blur-xs">
+          <button
+            type="button"
+            aria-label="Đóng nền"
+            onClick={() => setSwapModalOpen(false)}
+            className="fixed inset-0 -z-10 h-full w-full cursor-default border-0 bg-transparent p-0"
+          />
+          <section
+            aria-label="Gửi yêu cầu đổi ca hai chiều"
+            className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-t-[28px] bg-card p-5 sm:rounded-[28px] sm:p-6 shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="eyebrow">Hoán đổi ca trực tiếp</p>
+                <h2 className="mt-1 text-xl font-bold">Đổi ca 2 chiều giữa 2 nhân viên</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSwapModalOpen(false)}
+                aria-label="Đóng hộp thoại đổi ca"
+                className="grid size-9 shrink-0 place-items-center rounded-full bg-muted hover:bg-muted/80"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+
+            <p className="mt-2 text-xs text-muted-foreground">
+              Chọn 1 ca sắp tới của bạn và 1 ca của đồng nghiệp. Không có làm thay 1 chiều và không
+              cần quản lý duyệt; đơn không xuất hiện trên màn hình Duyệt đơn.
+            </p>
+
+            <div className="mt-4 space-y-3">
+              <label className="block text-xs font-bold text-foreground">
+                <span>1. Ca của bạn muốn đổi đi:</span>
+                {mySwappableShifts.length === 0 ? (
+                  <p className="mt-1.5 rounded-xl border border-dashed p-3 font-normal text-muted-foreground">
+                    Bạn chưa có ca sắp tới nào đủ điều kiện đổi (chưa bắt đầu và chưa có lượt chấm).
+                  </p>
+                ) : (
+                  <select
+                    value={selectedMyShiftId}
+                    onChange={(e) => setSelectedMyShiftId(e.target.value)}
+                    className="mt-1.5 h-11 w-full rounded-xl border bg-background px-3 text-xs font-semibold outline-none focus:ring-2 focus:ring-primary/25"
+                  >
+                    {mySwappableShifts.map((s) => (
+                      <option key={s.shift_id} value={s.shift_id}>
+                        {formatShiftSlotVn(s.starts_at, s.ends_at)}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </label>
+
+              <label className="block text-xs font-bold text-foreground">
+                <span>2. Ca của đồng nghiệp muốn đổi sang:</span>
+                {peerSwappableShifts.length === 0 ? (
+                  <p className="mt-1.5 rounded-xl border border-dashed p-3 font-normal text-muted-foreground">
+                    Chưa có ca sắp tới nào của đồng nghiệp đủ điều kiện đổi.
+                  </p>
+                ) : (
+                  <select
+                    value={selectedPeerShiftId}
+                    onChange={(e) => setSelectedPeerShiftId(e.target.value)}
+                    className="mt-1.5 h-11 w-full rounded-xl border bg-background px-3 text-xs font-semibold outline-none focus:ring-2 focus:ring-primary/25"
+                  >
+                    {peerSwappableShifts.map((s) => (
+                      <option key={s.shift_id} value={s.shift_id}>
+                        {s.employee_name} ({s.employee_code}) · {formatShiftSlotVn(s.starts_at, s.ends_at)}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </label>
+
+              {selectedMyShift && selectedPeerShift && (
+                <SwapComparisonBox
+                  before={{
+                    requester: {
+                      employee_id: activeUser.id,
+                      employee_code: activeUser.employeeCode,
+                      full_name: activeUser.name,
+                      shift_id: selectedMyShift.shift_id,
+                      starts_at: selectedMyShift.starts_at,
+                      ends_at: selectedMyShift.ends_at,
+                    },
+                    target: {
+                      employee_id: selectedPeerShift.employee_id,
+                      employee_code: selectedPeerShift.employee_code,
+                      full_name: selectedPeerShift.employee_name,
+                      shift_id: selectedPeerShift.shift_id,
+                      starts_at: selectedPeerShift.starts_at,
+                      ends_at: selectedPeerShift.ends_at,
+                    },
+                  }}
+                  after={{
+                    requester: {
+                      employee_id: activeUser.id,
+                      employee_code: activeUser.employeeCode,
+                      full_name: activeUser.name,
+                      shift_id: selectedPeerShift.shift_id,
+                      starts_at: selectedPeerShift.starts_at,
+                      ends_at: selectedPeerShift.ends_at,
+                    },
+                    target: {
+                      employee_id: selectedPeerShift.employee_id,
+                      employee_code: selectedPeerShift.employee_code,
+                      full_name: selectedPeerShift.employee_name,
+                      shift_id: selectedMyShift.shift_id,
+                      starts_at: selectedMyShift.starts_at,
+                      ends_at: selectedMyShift.ends_at,
+                    },
+                  }}
+                />
+              )}
+
+              <label className="block text-xs font-bold text-foreground">
+                <span>Lời nhắn gửi đồng nghiệp (tùy chọn):</span>
+                <input
+                  type="text"
+                  value={swapNote}
+                  onChange={(e) => setSwapNote(e.target.value)}
+                  placeholder="VD: Mình bận việc gia đình sáng T3, đổi sang chiều T3 giúp mình nhé"
+                  className="mt-1.5 h-10 w-full rounded-xl border bg-background px-3 text-xs font-normal outline-none focus:ring-2 focus:ring-primary/25"
+                />
+              </label>
+
+              {swapError && (
+                <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-800">
+                  {swapError}
+                </div>
+              )}
+            </div>
+
+            <div className="mt-5 flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setSwapModalOpen(false)}
+                className="rounded-xl border px-4 py-2.5 text-xs font-bold"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={
+                  swapSubmitting || !selectedMyShift || !selectedPeerShift
+                }
+                onClick={() => void handleSubmitSwap()}
+                className="flex items-center gap-1.5 rounded-xl bg-primary px-4 py-2.5 text-xs font-bold text-primary-foreground shadow-xs disabled:opacity-50"
+              >
+                <ArrowLeftRight className="size-3.5" />
+                {swapSubmitting ? 'Đang gửi...' : 'Gửi yêu cầu đổi ca'}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
 
       {editing && (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 p-0 sm:items-center sm:p-4 backdrop-blur-xs">
@@ -1827,104 +2599,456 @@ function ApprovalsTab({
   onDecide,
 }: {
   items: ApprovalItem[];
-  onDecide: (id: string, approved: boolean) => void;
+  onDecide: (
+    id: string,
+    approved: boolean,
+    options?: ReviewApprovalOptions,
+  ) => Promise<void> | void;
 }) {
-  const pendingItems = items.filter((i) => i.status === 'pending');
+  const [subTab, setSubTab] = useState<'missing_punch' | 'overtime' | 'history'>('missing_punch');
+  const [expandedMissingId, setExpandedMissingId] = useState<string | null>(null);
+  const [minutesDraftById, setMinutesDraftById] = useState<Record<string, string>>({});
+  const [noteDraftById, setNoteDraftById] = useState<Record<string, string>>({});
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const missingPending = useMemo(
+    () => items.filter((i) => i.status === 'pending' && i.category === 'missing_punch'),
+    [items],
+  );
+  const overtimePending = useMemo(
+    () => items.filter((i) => i.status === 'pending' && i.category === 'overtime'),
+    [items],
+  );
+  const resolvedHistory = useMemo(
+    () => items.filter((i) => i.status === 'approved' || i.status === 'rejected'),
+    [items],
+  );
+
+  const totalPending = missingPending.length + overtimePending.length;
+  const visibleItems =
+    subTab === 'missing_punch'
+      ? missingPending
+      : subTab === 'overtime'
+        ? overtimePending
+        : resolvedHistory;
+
+  const getMissingMinutesDraft = (item: ApprovalItem): string => {
+    if (minutesDraftById[item.id] !== undefined) return minutesDraftById[item.id];
+    // Never default to scheduled full shift when there is no employee explanation
+    if (item.hasExplanation && item.proposedMinutes !== undefined) {
+      return String(item.proposedMinutes);
+    }
+    return '';
+  };
+
+  const getOtMinutesDraft = (item: ApprovalItem): string => {
+    if (minutesDraftById[item.id] !== undefined) return minutesDraftById[item.id];
+    return String(item.proposedMinutes ?? 0);
+  };
+
+  const runDecision = async (
+    item: ApprovalItem,
+    approved: boolean,
+    options?: ReviewApprovalOptions,
+  ) => {
+    setBusyId(item.id);
+    try {
+      await onDecide(item.id, approved, options);
+      if (expandedMissingId === item.id) setExpandedMissingId(null);
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   return (
     <>
-      <div className="mb-4 flex items-center justify-between">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <div>
           <p className="eyebrow">Hàng đợi kiểm duyệt</p>
           <h2 className="mt-1 text-lg font-bold">
-            Ngoại lệ chấm công & Yêu cầu tăng ca
+            Thiếu lượt chấm & Yêu cầu tăng ca
           </h2>
         </div>
         <span className="rounded-full bg-amber-50 px-3 py-1 text-xs font-bold text-amber-700 border border-amber-200">
-          {pendingItems.length} mục đang chờ
+          {totalPending} mục đang chờ
         </span>
       </div>
 
-      {pendingItems.length === 0 ? (
-        <div className="rounded-3xl border bg-card p-12 text-center shadow-2xs">
-          <CheckCircle2 className="mx-auto size-12 text-emerald-600" />
-          <h3 className="mt-4 text-xl font-bold">Tất cả đã được giải quyết</h3>
-          <p className="mt-2 text-sm text-muted-foreground">
-            Không có ngoại lệ chấm công hoặc đơn OT nào đang tồn đọng.
+      <div className="mb-4 flex flex-wrap gap-2">
+        <button
+          type="button"
+          onClick={() => setSubTab('missing_punch')}
+          className={`flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold transition ${
+            subTab === 'missing_punch'
+              ? 'border-primary bg-secondary text-primary'
+              : 'bg-card text-muted-foreground hover:bg-muted'
+          }`}
+        >
+          <span>Thiếu lượt chấm</span>
+          <span className="rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] text-white">
+            {missingPending.length}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSubTab('overtime')}
+          className={`flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold transition ${
+            subTab === 'overtime'
+              ? 'border-primary bg-secondary text-primary'
+              : 'bg-card text-muted-foreground hover:bg-muted'
+          }`}
+        >
+          <span>Tăng ca</span>
+          <span className="rounded-full bg-blue-600 px-1.5 py-0.5 text-[10px] text-white">
+            {overtimePending.length}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSubTab('history')}
+          className={`flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold transition ${
+            subTab === 'history'
+              ? 'border-primary bg-secondary text-primary'
+              : 'bg-card text-muted-foreground hover:bg-muted'
+          }`}
+        >
+          <span>Lịch sử đã xử lý</span>
+          <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] text-foreground">
+            {resolvedHistory.length}
+          </span>
+        </button>
+      </div>
+
+      {visibleItems.length === 0 ? (
+        <div className="rounded-3xl border bg-card p-10 text-center shadow-2xs">
+          <CheckCircle2 className="mx-auto size-11 text-emerald-600" />
+          <h3 className="mt-3 text-lg font-bold">
+            {subTab === 'missing_punch'
+              ? 'Không có mục Thiếu lượt chấm đang chờ'
+              : subTab === 'overtime'
+                ? 'Không có yêu cầu Tăng ca đang chờ'
+                : 'Chưa có lịch sử xử lý'}
+          </h3>
+          <p className="mt-1.5 text-xs text-muted-foreground">
+            Dữ liệu chấm công gốc luôn được giữ nguyên. Yêu cầu đổi ca của nhân viên được xử lý trực
+            tiếp trong Lịch làm.
           </p>
         </div>
       ) : (
         <div className="space-y-4">
-          {pendingItems.map((item) => (
-            <section
-              key={item.id}
-              className="rounded-3xl border bg-card p-5 shadow-2xs"
-            >
-              <div className="flex items-start gap-3.5">
-                <div
-                  className={`grid size-11 shrink-0 place-items-center rounded-2xl ${
-                    item.kind === 'overtime'
-                      ? 'bg-blue-100 text-blue-700'
-                      : 'bg-amber-100 text-amber-700'
-                  }`}
-                >
-                  {item.kind === 'overtime' ? (
-                    <Clock3 className="size-5" />
-                  ) : (
-                    <AlertCircle className="size-5" />
-                  )}
+          {visibleItems.map((item) => {
+            const isExpanded = expandedMissingId === item.id;
+            const rawMinDraft = getMissingMinutesDraft(item);
+            const parsedMissingMins =
+              rawMinDraft.trim() === '' ? NaN : Number(rawMinDraft);
+            const validMissingMins =
+              Number.isInteger(parsedMissingMins) &&
+              parsedMissingMins >= 0 &&
+              parsedMissingMins <= item.scheduledMinutes;
+
+            const rawOtDraft = getOtMinutesDraft(item);
+            const maxOtMins = item.proposedMinutes ?? 1440;
+            const parsedOtMins =
+              rawOtDraft.trim() === '' ? NaN : Number(rawOtDraft);
+            const validOtMins =
+              Number.isInteger(parsedOtMins) &&
+              parsedOtMins >= 0 &&
+              parsedOtMins <= maxOtMins;
+
+            const noteDraft = noteDraftById[item.id] ?? '';
+
+            return (
+              <section
+                key={item.id}
+                className="rounded-3xl border bg-card p-4 sm:p-5 shadow-2xs"
+              >
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-start">
+                  <div
+                    className={`grid size-10 shrink-0 place-items-center rounded-2xl ${
+                      item.category === 'overtime'
+                        ? 'bg-blue-100 text-blue-700'
+                        : 'bg-amber-100 text-amber-700'
+                    }`}
+                  >
+                    {item.category === 'overtime' ? (
+                      <Clock3 className="size-5" />
+                    ) : (
+                      <AlertCircle className="size-5" />
+                    )}
+                  </div>
+
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-base font-bold text-foreground">
+                        {item.employeeName} ({item.employeeCode}) · {item.typeLabel}
+                      </h3>
+                      <span
+                        className={`rounded-md border px-2 py-0.5 text-[10px] font-bold ${
+                          item.sourceKind === 'auto_alert'
+                            ? 'border-amber-200 bg-amber-50 text-amber-800'
+                            : item.sourceKind === 'employee_explanation'
+                              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                              : 'border-blue-200 bg-blue-50 text-blue-800'
+                        }`}
+                      >
+                        {item.sourceLabel}
+                      </span>
+                      {item.status !== 'pending' && (
+                        <span
+                          className={`rounded-md px-2 py-0.5 text-[10px] font-bold ${
+                            item.status === 'approved'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-rose-100 text-rose-800'
+                          }`}
+                        >
+                          {item.status === 'approved' ? 'Đã xác nhận / duyệt' : 'Đã từ chối'}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="mt-3 grid gap-2 rounded-2xl border bg-muted/35 p-3.5 text-xs sm:grid-cols-2">
+                      <div>
+                        <span className="font-semibold text-muted-foreground">Ngày làm: </span>
+                        <span className="font-bold text-foreground">{item.dateStr}</span>
+                      </div>
+                      <div>
+                        <span className="font-semibold text-muted-foreground">Ca theo lịch: </span>
+                        <span className="font-bold text-foreground">
+                          {item.shiftTime} ({formatDurationVi(item.scheduledMinutes)})
+                        </span>
+                      </div>
+                      <div>
+                        <span className="font-semibold text-muted-foreground">
+                          Giờ vào/ra thực tế (gốc):{' '}
+                        </span>
+                        <span className="font-bold text-foreground">{item.actualTimes}</span>
+                      </div>
+                      <div>
+                        <span className="font-semibold text-muted-foreground">
+                          {item.category === 'overtime' ? 'Xin duyệt: ' : 'Đang thiếu: '}
+                        </span>
+                        <span className="font-bold text-foreground">
+                          {item.whatIsMissingOrRequested}
+                        </span>
+                      </div>
+                    </div>
+
+                    {item.category === 'missing_punch' ? (
+                      <div
+                        className={`mt-3 rounded-2xl border p-3.5 text-xs leading-5 ${
+                          item.hasExplanation
+                            ? 'border-emerald-200 bg-emerald-50/40'
+                            : 'border-amber-200 bg-amber-50/60'
+                        }`}
+                      >
+                        {item.hasExplanation ? (
+                          <p className="font-semibold text-foreground">
+                            Giải trình từ nhân viên:{' '}
+                            <span className="font-normal">{item.explanationMessage}</span>
+                          </p>
+                        ) : (
+                          <div>
+                            <p className="font-bold text-amber-900">Chưa có giải trình</p>
+                            <p className="mt-0.5 text-amber-800">
+                              Đây là cảnh báo tự động từ hệ thống. Không lấy giờ theo lịch làm bằng
+                              chứng và không tự cộng đủ ca.
+                            </p>
+                          </div>
+                        )}
+                        <p className="mt-2 font-semibold text-primary">
+                          Tác động giờ công: {item.impactSummary}
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="mt-3 rounded-2xl border border-blue-200 bg-blue-50/40 p-3.5 text-xs leading-5">
+                        <p className="font-semibold text-foreground">
+                          Lý do tăng ca: <span className="font-normal">{item.reason}</span>
+                        </p>
+                        <p className="mt-1.5 font-semibold text-primary">
+                          Tác động giờ công: {item.impactSummary}
+                        </p>
+                      </div>
+                    )}
+
+                    {item.status === 'pending' && item.category === 'missing_punch' && (
+                      <div className="mt-3 space-y-3">
+                        {isExpanded && (
+                          <div className="rounded-2xl border border-primary/25 bg-secondary/20 p-3.5 text-xs space-y-2.5">
+                            <label className="block font-bold text-foreground">
+                              <span>
+                                Số phút công thường xác nhận (tối đa {item.scheduledMinutes} phút):
+                              </span>
+                              <input
+                                type="number"
+                                min={0}
+                                max={item.scheduledMinutes}
+                                value={rawMinDraft}
+                                onChange={(e) =>
+                                  setMinutesDraftById((prev) => ({
+                                    ...prev,
+                                    [item.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder="Nhập số phút thực tế (không tự điền đủ ca)"
+                                className="mt-1.5 h-10 w-full rounded-xl border bg-background px-3 text-xs font-semibold outline-none focus:ring-2 focus:ring-primary/25"
+                              />
+                            </label>
+                            <p className="text-[11px] text-muted-foreground">
+                              {validMissingMins
+                                ? `Thay đổi sau xác nhận: ${parsedMissingMins} phút công thường (${
+                                    parsedMissingMins - item.currentRegularMinutes >= 0 ? '+' : ''
+                                  }${parsedMissingMins - item.currentRegularMinutes} phút so với hiện tại ${item.currentRegularMinutes}p). Giờ chấm gốc giữ nguyên.`
+                                : 'Vui lòng nhập số phút công thực tế đã đối chiếu (0 đến thời lượng ca).'}
+                            </p>
+                            <label className="block font-bold text-foreground">
+                              <span>Ghi chú xác nhận (tùy chọn):</span>
+                              <input
+                                type="text"
+                                value={noteDraft}
+                                onChange={(e) =>
+                                  setNoteDraftById((prev) => ({
+                                    ...prev,
+                                    [item.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder="VD: Đã đối chiếu camera, xác nhận 180 phút công"
+                                className="mt-1 h-9 w-full rounded-xl border bg-background px-3 text-xs font-normal outline-none focus:ring-2 focus:ring-primary/25"
+                              />
+                            </label>
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap gap-2">
+                          {!isExpanded ? (
+                            <button
+                              type="button"
+                              disabled={busyId === item.id}
+                              onClick={() => setExpandedMissingId(item.id)}
+                              className="flex min-w-[180px] flex-1 items-center justify-center gap-2 rounded-xl bg-primary px-4 py-2.5 text-xs font-bold text-primary-foreground shadow-xs hover:opacity-95 transition"
+                            >
+                              <Check className="size-4" />
+                              Xem &amp; xác nhận giờ công
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={busyId === item.id || !validMissingMins}
+                              onClick={() =>
+                                void runDecision(item, true, {
+                                  confirmedMinutes: parsedMissingMins,
+                                  reviewNote: noteDraft.trim() || undefined,
+                                })
+                              }
+                              className="flex min-w-[180px] flex-1 items-center justify-center gap-2 rounded-xl bg-primary px-4 py-2.5 text-xs font-bold text-primary-foreground shadow-xs hover:opacity-95 disabled:opacity-50 transition"
+                            >
+                              <Check className="size-4" />
+                              {validMissingMins
+                                ? `Xác nhận ${parsedMissingMins} phút giờ công`
+                                : 'Nhập số phút để xác nhận'}
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            disabled={busyId === item.id}
+                            onClick={() =>
+                              void runDecision(item, false, {
+                                reviewNote: noteDraft.trim() || undefined,
+                              })
+                            }
+                            className="flex items-center justify-center gap-1.5 rounded-xl border bg-background px-4 py-2.5 text-xs font-bold hover:bg-muted disabled:opacity-50 transition"
+                          >
+                            <X className="size-4" />
+                            Từ chối
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {item.status === 'pending' && item.category === 'overtime' && (
+                      <div className="mt-3 space-y-3">
+                        <div className="grid gap-2.5 rounded-2xl border bg-background p-3.5 text-xs sm:grid-cols-2">
+                          <label className="block font-bold text-foreground">
+                            <span>Số phút tăng ca duyệt (tối đa {maxOtMins} phút):</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={maxOtMins}
+                              value={rawOtDraft}
+                              onChange={(e) =>
+                                setMinutesDraftById((prev) => ({
+                                  ...prev,
+                                  [item.id]: e.target.value,
+                                }))
+                              }
+                              className="mt-1 h-9 w-full rounded-xl border bg-background px-3 text-xs font-semibold outline-none focus:ring-2 focus:ring-primary/25"
+                            />
+                          </label>
+                          <label className="block font-bold text-foreground">
+                            <span>Ghi chú duyệt (tùy chọn):</span>
+                            <input
+                              type="text"
+                              value={noteDraft}
+                              onChange={(e) =>
+                                setNoteDraftById((prev) => ({
+                                  ...prev,
+                                  [item.id]: e.target.value,
+                                }))
+                              }
+                              placeholder="VD: Duyệt ở lại cắm hoa đơn gấp"
+                              className="mt-1 h-9 w-full rounded-xl border bg-background px-3 text-xs font-normal outline-none focus:ring-2 focus:ring-primary/25"
+                            />
+                          </label>
+                        </div>
+
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            disabled={busyId === item.id || !validOtMins}
+                            onClick={() =>
+                              void runDecision(item, true, {
+                                approvedMinutes: parsedOtMins,
+                                reviewNote: noteDraft.trim() || undefined,
+                              })
+                            }
+                            className="flex min-w-[180px] flex-1 items-center justify-center gap-2 rounded-xl bg-primary px-4 py-2.5 text-xs font-bold text-primary-foreground shadow-xs hover:opacity-95 disabled:opacity-50 transition"
+                          >
+                            <Check className="size-4" />
+                            Duyệt {validOtMins ? parsedOtMins : item.proposedMinutes ?? 0} phút tăng ca
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyId === item.id}
+                            onClick={() =>
+                              void runDecision(item, false, {
+                                reviewNote: noteDraft.trim() || undefined,
+                              })
+                            }
+                            className="flex items-center justify-center gap-1.5 rounded-xl border bg-background px-4 py-2.5 text-xs font-bold hover:bg-muted disabled:opacity-50 transition"
+                          >
+                            <X className="size-4" />
+                            Từ chối
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {item.status !== 'pending' && (
+                      <div className="mt-3 rounded-2xl border bg-muted/20 p-3 text-xs text-muted-foreground">
+                        <span className="font-semibold text-foreground">Người duyệt: </span>
+                        {item.reviewedByName || 'Quản lý'} ·{' '}
+                        <span className="font-semibold text-foreground">Thời gian: </span>
+                        {formatDateTimeVi(item.reviewedAt)}
+                        {item.reviewNote ? ` · Ghi chú: ${item.reviewNote}` : ''}
+                      </div>
+                    )}
+                  </div>
                 </div>
-
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h3 className="text-base font-bold text-foreground">
-                      {item.employeeName} · {item.typeLabel}
-                    </h3>
-                    <span className="rounded-md bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-700 border border-amber-200">
-                      Chờ Admin duyệt
-                    </span>
-                  </div>
-
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    {item.dateStr} · Ca lịch: {item.shiftTime}
-                    {item.actualTimes ? ` · Thực tế: ${item.actualTimes}` : ''}
-                  </p>
-
-                  <div className="mt-3 rounded-2xl bg-muted/60 p-4 text-xs leading-6">
-                    <p className="font-semibold text-foreground">
-                      Lý do giải trình:{' '}
-                      <span className="font-normal">{item.reason}</span>
-                    </p>
-                    <p className="mt-1 text-muted-foreground">
-                      Bằng chứng GPS/Hệ thống: {item.evidence}
-                    </p>
-                    <p className="mt-2 font-bold text-primary">
-                      Đề xuất tính công: {item.requestedPayable}
-                    </p>
-                  </div>
-
-                  <div className="mt-4 flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onDecide(item.id, true)}
-                      className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-primary px-4 py-2.5 text-xs font-bold text-primary-foreground shadow-xs hover:opacity-95 transition"
-                    >
-                      <Check className="size-4" />
-                      Duyệt & Cộng Payable
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onDecide(item.id, false)}
-                      className="flex items-center justify-center gap-1.5 rounded-xl border bg-background px-4 py-2.5 text-xs font-bold hover:bg-muted transition"
-                    >
-                      <X className="size-4" />
-                      Từ chối
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </section>
-          ))}
+              </section>
+            );
+          })}
         </div>
       )}
     </>

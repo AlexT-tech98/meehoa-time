@@ -1,3 +1,4 @@
+import { formatActualPunchSummary } from './data-service';
 import { distanceMeters } from './time-engine';
 import type {
   ApprovalItemData,
@@ -11,6 +12,10 @@ import type {
   EmployeeExceptionItem,
   ProvisionStaffInput,
   ProvisionStaffResult,
+  ReviewApprovalOptions,
+  ShiftSwapRequestData,
+  ShiftSwapScheduleSnapshot,
+  SwappableShiftItem,
 } from './data-service';
 
 export interface DbAttendanceExceptionRow {
@@ -32,6 +37,8 @@ export interface DbAttendanceExceptionRow {
   minutes: number | null;
   detected_at: string;
   resolved_at: string | null;
+  reviewed_by?: string | null;
+  review_note?: string | null;
 }
 
 export interface DbExplanationRow {
@@ -60,6 +67,7 @@ export interface DbOvertimeRow {
   status: 'open' | 'submitted' | 'approved' | 'rejected' | 'cancelled';
   reviewed_by: string | null;
   reviewed_at: string | null;
+  review_note?: string | null;
   created_at: string;
 }
 
@@ -88,6 +96,7 @@ export interface MockState {
   attendanceExceptions: DbAttendanceExceptionRow[];
   explanations: DbExplanationRow[];
   overtimeRequests: DbOvertimeRow[];
+  shiftSwapRequests: ShiftSwapRequestData[];
   payrollPeriods: DbPayrollPeriod[];
   payrollLines: DbPayrollLine[];
   wageHistories: DbWageHistoryRow[];
@@ -337,10 +346,13 @@ function createInitialMockState(referenceNowMs = Date.now()): MockState {
         minutes: 240,
         detected_at: `${twoDaysAgoIso}T18:05:00+07:00`,
         resolved_at: null,
+        reviewed_by: null,
+        review_note: null,
       },
     ],
     explanations: [],
     overtimeRequests: [],
+    shiftSwapRequests: [],
     payrollPeriods: [],
     payrollLines: [],
     wageHistories: [],
@@ -357,7 +369,10 @@ function loadInitialMockState(): MockState {
   if (typeof window !== 'undefined' && window.sessionStorage) {
     try {
       const raw = window.sessionStorage.getItem(MOCK_STORAGE_KEY);
-      if (raw) return JSON.parse(raw) as MockState;
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<MockState>;
+        return { ...createInitialMockState(), ...parsed, shiftSwapRequests: parsed.shiftSwapRequests ?? [] };
+      }
     } catch {
       // ignore invalid stored state
     }
@@ -386,6 +401,7 @@ export function resetMockState(options?: { emptyOperational?: boolean; nowMs?: n
     state.attendanceExceptions = [];
     state.explanations = [];
     state.overtimeRequests = [];
+    state.shiftSwapRequests = [];
     state.payrollPeriods = [];
     state.payrollLines = [];
   }
@@ -852,6 +868,8 @@ function upsertException(
     minutes,
     detected_at: nowIso(),
     resolved_at: null,
+    reviewed_by: null,
+    review_note: null,
   };
   state.attendanceExceptions.push(row);
   return row;
@@ -1075,11 +1093,36 @@ export function mockSubmitOvertimeRequest(input: {
     status: 'submitted',
     reviewed_by: null,
     reviewed_at: null,
+    review_note: null,
     created_at: nowIso(),
   };
   state.overtimeRequests.push(row);
   shift.pending_minutes = input.requestedMinutes;
   return row;
+}
+
+function formatMockVnHm(iso: string): string {
+  return new Intl.DateTimeFormat('vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(new Date(iso));
+}
+
+function formatMockVnDate(iso: string): string {
+  return new Intl.DateTimeFormat('vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  }).format(new Date(iso));
+}
+
+function formatMockScheduledShift(shift?: DbShift): string {
+  if (!shift) return 'Chưa rõ ca lịch';
+  const cross = vnLocalIsoDate(new Date(shift.starts_at).getTime()) !== vnLocalIsoDate(new Date(shift.ends_at).getTime());
+  return `${formatMockVnHm(shift.starts_at)}–${formatMockVnHm(shift.ends_at)}${cross ? ' (+1 ngày)' : ''}`;
 }
 
 export function mockFetchPendingApprovals(): ApprovalItemData[] {
@@ -1089,23 +1132,67 @@ export function mockFetchPendingApprovals(): ApprovalItemData[] {
   const items: ApprovalItemData[] = [];
   for (const ot of state.overtimeRequests) {
     const profile = state.profiles.find((p) => p.id === ot.employee_id);
+    const reviewer = ot.reviewed_by ? state.profiles.find((p) => p.id === ot.reviewed_by) : null;
     const shift = state.shifts.find((s) => s.id === ot.shift_id);
-    const sStart = shift ? new Date(shift.starts_at) : new Date();
-    const sEnd = shift ? new Date(shift.ends_at) : new Date();
+    const events = shift
+      ? state.attendanceEvents
+          .filter((a) => a.shift_id === shift.id && a.employee_id === shift.employee_id)
+          .sort((a, b) => new Date(a.occurred_at).getTime() - new Date(b.occurred_at).getTime())
+      : [];
+    const checkInAt = events.find((e) => e.event === 'check_in')?.occurred_at ?? null;
+    const checkOutAt = [...events].reverse().find((e) => e.event === 'check_out')?.occurred_at ?? null;
+    const scheduledMinutes = shift
+      ? Math.max(
+          0,
+          Math.floor((new Date(shift.ends_at).getTime() - new Date(shift.starts_at).getTime()) / 60000) -
+            (shift.break_minutes || 0),
+        )
+      : 0;
+    const sStartIso = shift?.starts_at || ot.created_at;
+    const sEndIso = shift?.ends_at || ot.created_at;
+    const status = ot.status === 'submitted' || ot.status === 'open' ? 'pending' : (ot.status as 'approved' | 'rejected');
     items.push({
       id: ot.id,
       shiftId: ot.shift_id,
       employeeId: ot.employee_id,
+      employeeCode: profile?.employee_code || 'NV',
       employeeName: profile?.full_name || 'Nhân viên',
+      category: 'overtime',
       kind: 'overtime',
-      typeLabel: 'Tăng ca (OT)',
-      dateStr: sStart.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' }),
-      shiftTime: `${sStart.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}–${sEnd.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}`,
-      evidence: `Đề xuất +${ot.requested_minutes} phút`,
-      reason: ot.reason || 'Checkout sau giờ ca',
-      requestedPayable: `+${Math.round((ot.requested_minutes / 60) * 10) / 10}h`,
+      typeLabel: `Xin duyệt +${ot.requested_minutes} phút tăng ca`,
+      sourceKind: 'overtime_request',
+      sourceLabel: 'Yêu cầu tăng ca từ nhân viên',
+      dateStr: formatMockVnDate(sStartIso),
+      shiftStartsAt: sStartIso,
+      shiftEndsAt: sEndIso,
+      shiftTime: formatMockScheduledShift(shift),
+      scheduledMinutes,
+      currentRegularMinutes: shift?.regular_minutes || 0,
+      currentOvertimeMinutes: shift?.overtime_minutes || 0,
+      currentPendingMinutes: shift?.pending_minutes || 0,
+      actualCheckInAt: checkInAt,
+      actualCheckOutAt: checkOutAt,
+      actualTimes: formatActualPunchSummary(checkInAt, checkOutAt, shift?.starts_at),
+      whatIsMissingOrRequested: `Xin duyệt +${ot.requested_minutes} phút tăng ca sau giờ ca`,
+      hasExplanation: true,
+      explanationMessage: ot.reason || null,
+      proposedStart: null,
+      proposedEnd: null,
+      evidence: `Ngoài ca thực tế đề xuất +${ot.requested_minutes} phút`,
+      reason: ot.reason || 'Nhân viên không ghi lý do thêm',
+      requestedPayable: `+${ot.requested_minutes} phút tăng ca`,
+      impactSummary:
+        status === 'pending'
+          ? `Nếu duyệt đủ: +${ot.requested_minutes} phút OT (hiện 0 phút OT được tính lương)`
+          : status === 'approved'
+            ? `Đã cộng +${ot.approved_minutes ?? 0} phút OT vào giờ công duyệt`
+            : 'Đã từ chối: +0 phút OT',
       proposedMinutes: ot.requested_minutes,
-      status: ot.status === 'submitted' || ot.status === 'open' ? 'pending' : (ot.status as 'approved' | 'rejected'),
+      approvedMinutes: ot.approved_minutes ?? null,
+      status,
+      reviewedByName: reviewer ? `${reviewer.full_name} (${reviewer.employee_code || 'QL'})` : null,
+      reviewedAt: ot.reviewed_at ?? null,
+      reviewNote: ot.review_note ?? null,
     });
   }
 
@@ -1114,60 +1201,149 @@ export function mockFetchPendingApprovals(): ApprovalItemData[] {
     const profile = state.profiles.find((p) => p.id === exc.employee_id);
     const shift = state.shifts.find((s) => s.id === exc.shift_id);
     const expl = state.explanations
-      .filter((x) => x.exception_id === exc.id && x.status === 'submitted')
+      .filter((x) => x.exception_id === exc.id)
       .sort((a, b) => new Date(b.submitted_at).getTime() - new Date(a.submitted_at).getTime())[0];
-    const sStart = shift ? new Date(shift.starts_at) : new Date();
-    const sEnd = shift ? new Date(shift.ends_at) : new Date();
+    const reviewerId = exc.reviewed_by ?? expl?.reviewed_by ?? null;
+    const reviewer = reviewerId ? state.profiles.find((p) => p.id === reviewerId) : null;
+    const events = shift
+      ? state.attendanceEvents
+          .filter((a) => a.shift_id === shift.id && a.employee_id === shift.employee_id)
+          .sort((a, b) => new Date(a.occurred_at).getTime() - new Date(b.occurred_at).getTime())
+      : [];
+    const checkInAt = events.find((e) => e.event === 'check_in')?.occurred_at ?? null;
+    const checkOutAt = [...events].reverse().find((e) => e.event === 'check_out')?.occurred_at ?? null;
+    const scheduledMinutes = shift
+      ? Math.max(
+          0,
+          Math.floor((new Date(shift.ends_at).getTime() - new Date(shift.starts_at).getTime()) / 60000) -
+            (shift.break_minutes || 0),
+        )
+      : 0;
+    const currentRegular = shift?.regular_minutes || 0;
+    const hasExplanation = Boolean(expl);
+    const sStartIso = shift?.starts_at || exc.detected_at;
+    const sEndIso = shift?.ends_at || exc.detected_at;
+
     const typeLabel =
       exc.kind === 'late'
-        ? 'Đi trễ'
+        ? 'Đi trễ so với ca'
         : exc.kind === 'early_leave'
-          ? 'Về sớm'
+          ? 'Về sớm so với ca'
           : exc.kind === 'outside_geofence'
-            ? 'Ngoài vùng shop'
+            ? 'Chấm ngoài vùng shop'
             : exc.kind === 'low_gps_accuracy'
               ? 'GPS chưa đủ chính xác'
-              : 'Chưa đủ lượt chấm';
+              : exc.kind === 'missing_check_in'
+                ? 'Thiếu lượt chấm vào'
+                : 'Thiếu lượt chấm ra';
+
+    const whatIsMissingOrRequested =
+      exc.kind === 'missing_check_in'
+        ? 'Thiếu lượt chấm vào (check-in)'
+        : exc.kind === 'missing_check_out'
+          ? 'Thiếu lượt chấm ra (check-out)'
+          : exc.kind === 'late'
+            ? `Vào trễ ${exc.minutes || 0} phút so với giờ bắt đầu ca`
+            : exc.kind === 'early_leave'
+              ? `Ra sớm ${exc.minutes || 0} phút so với giờ kết thúc ca`
+              : typeLabel;
+
+    const proposedMinsFromExpl =
+      expl && expl.proposed_start && expl.proposed_end && shift
+        ? Math.max(
+            0,
+            Math.floor(
+              (Math.min(new Date(expl.proposed_end).getTime(), new Date(shift.ends_at).getTime()) -
+                Math.max(new Date(expl.proposed_start).getTime(), new Date(shift.starts_at).getTime())) /
+                60000,
+            ) - (shift.break_minutes || 0),
+          )
+        : hasExplanation
+          ? scheduledMinutes
+          : undefined;
+
+    const status = exc.status === 'open' || exc.status === 'submitted' ? 'pending' : (exc.status as 'approved' | 'rejected');
+    const impactSummary =
+      status === 'pending'
+        ? hasExplanation
+          ? `Giải trình đề xuất ${proposedMinsFromExpl ?? scheduledMinutes} phút công thường (thay đổi +${Math.max(0, (proposedMinsFromExpl ?? scheduledMinutes) - currentRegular)} phút so với hiện tại ${currentRegular}p)`
+          : `Chưa có giải trình — hiện giữ ${currentRegular}/${scheduledMinutes}p công thường (không tự cộng đủ ca)`
+        : status === 'approved'
+          ? `Đã xác nhận ${currentRegular}/${scheduledMinutes} phút công thường (giờ chấm gốc giữ nguyên)`
+          : `Đã từ chối — giữ nguyên ${currentRegular} phút công thực tế`;
 
     items.push({
       id: exc.id,
       explanationId: expl?.id,
       shiftId: exc.shift_id,
       employeeId: exc.employee_id,
+      employeeCode: profile?.employee_code || 'NV',
       employeeName: profile?.full_name || 'Nhân viên',
+      category: 'missing_punch',
       kind: 'exception',
+      exceptionKind: exc.kind,
       typeLabel,
-      dateStr: sStart.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' }),
-      shiftTime: `${sStart.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}–${sEnd.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}`,
-      evidence: exc.minutes ? `${exc.minutes} phút` : 'Hệ thống phát hiện',
-      reason: expl ? expl.message : 'Hệ thống tự động phát hiện',
-      requestedPayable: expl ? 'Khôi phục công theo giải trình' : 'Cần xem xét',
-      proposedMinutes: exc.minutes || 0,
-      status: exc.status === 'open' || exc.status === 'submitted' ? 'pending' : (exc.status as 'approved' | 'rejected'),
+      sourceKind: hasExplanation ? 'employee_explanation' : 'auto_alert',
+      sourceLabel: hasExplanation ? 'Giải trình từ nhân viên' : 'Cảnh báo tự động từ hệ thống',
+      dateStr: formatMockVnDate(sStartIso),
+      shiftStartsAt: sStartIso,
+      shiftEndsAt: sEndIso,
+      shiftTime: formatMockScheduledShift(shift),
+      scheduledMinutes,
+      currentRegularMinutes: currentRegular,
+      currentOvertimeMinutes: shift?.overtime_minutes || 0,
+      currentPendingMinutes: shift?.pending_minutes || 0,
+      actualCheckInAt: checkInAt,
+      actualCheckOutAt: checkOutAt,
+      actualTimes: formatActualPunchSummary(checkInAt, checkOutAt, shift?.starts_at),
+      whatIsMissingOrRequested,
+      hasExplanation,
+      explanationMessage: expl?.message ?? null,
+      proposedStart: expl?.proposed_start ?? null,
+      proposedEnd: expl?.proposed_end ?? null,
+      evidence: checkInAt || checkOutAt ? formatActualPunchSummary(checkInAt, checkOutAt, shift?.starts_at) : 'Không có lượt chấm gốc',
+      reason: expl ? expl.message : 'Chưa có giải trình',
+      requestedPayable: hasExplanation
+        ? `Xác nhận ${proposedMinsFromExpl ?? scheduledMinutes} phút công thường`
+        : 'Chờ quản lý xem & xác nhận thủ công',
+      impactSummary,
+      proposedMinutes: proposedMinsFromExpl,
+      approvedMinutes: status === 'approved' ? currentRegular : status === 'rejected' ? 0 : null,
+      status,
+      reviewedByName: reviewer ? `${reviewer.full_name} (${reviewer.employee_code || 'QL'})` : null,
+      reviewedAt: exc.resolved_at ?? expl?.reviewed_at ?? null,
+      reviewNote: exc.review_note ?? expl?.review_note ?? null,
     });
   }
 
   return items;
 }
 
-export function mockReviewApproval(item: ApprovalItemData, approved: boolean) {
+export function mockReviewApproval(
+  item: ApprovalItemData,
+  approved: boolean,
+  options?: ReviewApprovalOptions,
+) {
   const actor = requireActor();
   if (!isManagerRole(actor.role)) throw new Error('PERMISSION_DENIED_NOT_MANAGER');
 
   const decision = approved ? 'approved' : 'rejected';
+  const decidedAt = nowIso();
   if (item.kind === 'overtime') {
     const ot = state.overtimeRequests.find((o) => o.id === item.id);
     if (!ot) throw new Error('OVERTIME_REQUEST_NOT_FOUND');
     const shift = state.shifts.find((s) => s.id === ot.shift_id)!;
     if (isShiftInLockedPeriod(shift.starts_at)) throw new Error('PAYROLL_PERIOD_LOCKED');
 
+    const requestedChoice = options?.approvedMinutes ?? item.proposedMinutes ?? ot.requested_minutes;
     const approvedMins = approved
-      ? Math.max(0, Math.min(item.proposedMinutes ?? ot.requested_minutes, ot.requested_minutes))
+      ? Math.max(0, Math.min(requestedChoice, ot.requested_minutes))
       : 0;
     ot.status = decision;
     ot.approved_minutes = approvedMins;
     ot.reviewed_by = actor.id;
-    ot.reviewed_at = nowIso();
+    ot.reviewed_at = decidedAt;
+    ot.review_note = options?.reviewNote ?? null;
     shift.overtime_minutes = approvedMins;
     shift.pending_minutes = 0;
     const otExc = state.attendanceExceptions.find(
@@ -1175,7 +1351,9 @@ export function mockReviewApproval(item: ApprovalItemData, approved: boolean) {
     );
     if (otExc) {
       otExc.status = decision;
-      otExc.resolved_at = nowIso();
+      otExc.resolved_at = decidedAt;
+      otExc.reviewed_by = actor.id;
+      otExc.review_note = options?.reviewNote ?? null;
     }
     return;
   }
@@ -1189,17 +1367,28 @@ export function mockReviewApproval(item: ApprovalItemData, approved: boolean) {
     ? state.explanations.find((x) => x.id === item.explanationId)
     : state.explanations.find((x) => x.exception_id === exc.id && x.status === 'submitted');
 
-  exc.status = decision;
-  exc.resolved_at = nowIso();
-  if (expl) {
-    expl.status = decision;
-    expl.reviewed_by = actor.id;
-    expl.reviewed_at = nowIso();
+  const hasExplicitInput =
+    options?.confirmedMinutes !== undefined ||
+    Boolean(options?.payableStart && options?.payableEnd);
+
+  if (
+    approved &&
+    (exc.kind === 'missing_check_in' || exc.kind === 'missing_check_out') &&
+    !expl &&
+    !hasExplicitInput
+  ) {
+    throw new Error('EXPLICIT_PAYABLE_CONFIRMATION_REQUIRED');
   }
 
   const openOtMins = state.overtimeRequests
     .filter((o) => o.shift_id === shift.id && (o.status === 'open' || o.status === 'submitted'))
     .reduce((sum, o) => sum + o.requested_minutes, 0);
+
+  const scheduledNet = Math.max(
+    0,
+    Math.floor((new Date(shift.ends_at).getTime() - new Date(shift.starts_at).getTime()) / 60000) -
+      (shift.break_minutes || 0),
+  );
 
   if (approved) {
     const events = state.attendanceEvents.filter(
@@ -1212,23 +1401,31 @@ export function mockReviewApproval(item: ApprovalItemData, approved: boolean) {
       .filter((a) => a.event === 'check_out')
       .sort((a, b) => new Date(b.occurred_at).getTime() - new Date(a.occurred_at).getTime())[0];
 
-    let pStart: string | null = expl?.proposed_start || shift.starts_at;
-    let pEnd: string | null = expl?.proposed_end || shift.ends_at;
+    let reg = shift.regular_minutes || 0;
+    let pStart: string | null = options?.payableStart ?? expl?.proposed_start ?? shift.starts_at;
+    let pEnd: string | null = options?.payableEnd ?? expl?.proposed_end ?? shift.ends_at;
 
-    if (!expl) {
-      if (exc.kind === 'missing_check_in') {
-        if (!checkOut) throw new Error('CANNOT_APPROVE_WITHOUT_CHECK_OUT');
-        pStart = shift.starts_at;
-        pEnd = new Date(
-          Math.min(new Date(checkOut.occurred_at).getTime(), new Date(shift.ends_at).getTime()),
-        ).toISOString();
-      } else if (exc.kind === 'missing_check_out') {
-        if (!checkIn) throw new Error('CANNOT_APPROVE_WITHOUT_CHECK_IN');
-        pStart = new Date(
-          Math.max(new Date(checkIn.occurred_at).getTime(), new Date(shift.starts_at).getTime()),
-        ).toISOString();
-        pEnd = shift.ends_at;
-      } else if (exc.kind === 'late') {
+    if (options?.payableStart && options?.payableEnd) {
+      const clampedStart = Math.max(new Date(options.payableStart).getTime(), new Date(shift.starts_at).getTime());
+      const clampedEnd = Math.min(new Date(options.payableEnd).getTime(), new Date(shift.ends_at).getTime());
+      if (clampedEnd < clampedStart) throw new Error('INVALID_PAYABLE_RANGE');
+      pStart = new Date(clampedStart).toISOString();
+      pEnd = new Date(clampedEnd).toISOString();
+      reg = Math.max(0, Math.floor((clampedEnd - clampedStart) / 60000) - (shift.break_minutes || 0));
+    } else if (options?.confirmedMinutes !== undefined) {
+      if (options.confirmedMinutes < 0 || options.confirmedMinutes > scheduledNet) {
+        throw new Error('EXCEEDS_SCHEDULED_SHIFT_MINUTES');
+      }
+      reg = options.confirmedMinutes;
+      const startMs = new Date(shift.starts_at).getTime();
+      const endMs = Math.min(
+        new Date(shift.ends_at).getTime(),
+        startMs + (reg + (shift.break_minutes || 0)) * 60000,
+      );
+      pStart = new Date(startMs).toISOString();
+      pEnd = new Date(endMs).toISOString();
+    } else if (!expl) {
+      if (exc.kind === 'late') {
         if (!checkOut) throw new Error('CANNOT_APPROVE_LATE_WITHOUT_CHECK_OUT');
         pStart = shift.starts_at;
         pEnd = new Date(
@@ -1241,24 +1438,334 @@ export function mockReviewApproval(item: ApprovalItemData, approved: boolean) {
         ).toISOString();
         pEnd = shift.ends_at;
       }
+      const clampedStart = Math.max(new Date(pStart!).getTime(), new Date(shift.starts_at).getTime());
+      const clampedEnd = Math.min(new Date(pEnd!).getTime(), new Date(shift.ends_at).getTime());
+      pStart = new Date(clampedStart).toISOString();
+      pEnd = new Date(clampedEnd).toISOString();
+      reg = Math.max(0, Math.floor((clampedEnd - clampedStart) / 60000) - (shift.break_minutes || 0));
+    } else {
+      const clampedStart = Math.max(new Date(pStart!).getTime(), new Date(shift.starts_at).getTime());
+      const clampedEnd = Math.min(new Date(pEnd!).getTime(), new Date(shift.ends_at).getTime());
+      pStart = new Date(clampedStart).toISOString();
+      pEnd = new Date(clampedEnd).toISOString();
+      reg = Math.max(0, Math.floor((clampedEnd - clampedStart) / 60000) - (shift.break_minutes || 0));
     }
 
-    if (pStart && pEnd) {
-      const clampedStart = Math.max(new Date(pStart).getTime(), new Date(shift.starts_at).getTime());
-      const clampedEnd = Math.min(new Date(pEnd).getTime(), new Date(shift.ends_at).getTime());
-      const reg = Math.max(
-        0,
-        Math.floor((clampedEnd - clampedStart) / 60000) - (shift.break_minutes || 0),
-      );
-      shift.payable_start = new Date(clampedStart).toISOString();
-      shift.payable_end = new Date(clampedEnd).toISOString();
-      shift.regular_minutes = reg;
-      shift.pending_minutes = openOtMins;
-      shift.status = 'approved';
-    }
+    shift.payable_start = pStart;
+    shift.payable_end = pEnd;
+    shift.regular_minutes = reg;
+    shift.pending_minutes = openOtMins;
+    shift.status = 'approved';
   } else {
     shift.pending_minutes = openOtMins;
   }
+
+  exc.status = decision;
+  exc.resolved_at = decidedAt;
+  exc.reviewed_by = actor.id;
+  exc.review_note = options?.reviewNote ?? null;
+  if (expl) {
+    expl.status = decision;
+    expl.reviewed_by = actor.id;
+    expl.reviewed_at = decidedAt;
+    if (options?.reviewNote) expl.review_note = options.reviewNote;
+  }
+}
+
+export function mockFetchSwappableShifts(fromIso?: string, toIso?: string): SwappableShiftItem[] {
+  requireActor();
+  const cur = nowMs();
+  const fromMs = fromIso ? new Date(fromIso).getTime() : null;
+  const toMs = toIso ? new Date(toIso).getTime() : null;
+
+  return state.shifts
+    .filter((s) => {
+      const prof = state.profiles.find((p) => p.id === s.employee_id && p.active);
+      if (!prof) return false;
+      if (s.status !== 'scheduled') return false;
+      if (new Date(s.starts_at).getTime() <= cur) return false;
+      if (fromMs !== null && new Date(s.ends_at).getTime() < fromMs) return false;
+      if (toMs !== null && new Date(s.starts_at).getTime() > toMs) return false;
+      if (state.attendanceEvents.some((ae) => ae.shift_id === s.id)) return false;
+      if (isShiftInLockedPeriod(s.starts_at)) return false;
+      return true;
+    })
+    .sort((a, b) => new Date(a.starts_at).getTime() - new Date(b.starts_at).getTime())
+    .map((s) => {
+      const prof = state.profiles.find((p) => p.id === s.employee_id)!;
+      return {
+        shift_id: s.id,
+        employee_id: s.employee_id,
+        employee_code: prof.employee_code || 'NV',
+        employee_name: prof.full_name || 'Nhân viên',
+        location_id: s.location_id,
+        starts_at: s.starts_at,
+        ends_at: s.ends_at,
+        note: s.note,
+        is_holiday: Boolean(s.is_holiday),
+      };
+    });
+}
+
+export function mockFetchMyShiftSwaps(): ShiftSwapRequestData[] {
+  const actor = currentActor();
+  if (!actor) return [];
+  return state.shiftSwapRequests
+    .filter(
+      (sr) =>
+        sr.requester_employee_id === actor.id ||
+        sr.target_employee_id === actor.id ||
+        isManagerRole(actor.role),
+    )
+    .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+}
+
+function hasMockSwapOverlap(employeeId: string, excludingShiftId: string, incomingShift: DbShift): boolean {
+  const inStart = new Date(incomingShift.starts_at).getTime();
+  const inEnd = new Date(incomingShift.ends_at).getTime();
+  return state.shifts.some((s) => {
+    if (s.employee_id !== employeeId || s.id === excludingShiftId || s.status === 'cancelled') {
+      return false;
+    }
+    const sStart = new Date(s.starts_at).getTime();
+    const sEnd = new Date(s.ends_at).getTime();
+    return sStart < inEnd && sEnd > inStart;
+  });
+}
+
+export function mockRequestShiftSwap(input: {
+  requesterShiftId: string;
+  targetShiftId: string;
+  note?: string;
+}): ShiftSwapRequestData {
+  const actor = requireActor();
+  const cur = nowMs();
+  if (!input.requesterShiftId || !input.targetShiftId || input.requesterShiftId === input.targetShiftId) {
+    throw new Error('INVALID_SWAP_SHIFTS');
+  }
+
+  const reqShift = state.shifts.find((s) => s.id === input.requesterShiftId);
+  const tgtShift = state.shifts.find((s) => s.id === input.targetShiftId);
+  if (!reqShift || !tgtShift) throw new Error('SHIFT_NOT_FOUND');
+  if (reqShift.employee_id !== actor.id) throw new Error('REQUESTER_SHIFT_NOT_OWNED');
+  if (tgtShift.employee_id === actor.id) throw new Error('CANNOT_SWAP_WITH_SELF');
+
+  const tgtProfile = state.profiles.find((p) => p.id === tgtShift.employee_id && p.active);
+  if (!tgtProfile) throw new Error('TARGET_EMPLOYEE_INACTIVE');
+  if (reqShift.status !== 'scheduled' || tgtShift.status !== 'scheduled') {
+    throw new Error('SHIFT_NOT_SWAPPABLE');
+  }
+  if (new Date(reqShift.starts_at).getTime() <= cur || new Date(tgtShift.starts_at).getTime() <= cur) {
+    throw new Error('SHIFT_ALREADY_STARTED');
+  }
+  if (state.attendanceEvents.some((ae) => ae.shift_id === reqShift.id || ae.shift_id === tgtShift.id)) {
+    throw new Error('SHIFT_ALREADY_PUNCHED');
+  }
+  if (isShiftInLockedPeriod(reqShift.starts_at) || isShiftInLockedPeriod(tgtShift.starts_at)) {
+    throw new Error('PAYROLL_PERIOD_LOCKED');
+  }
+  if (
+    state.shiftSwapRequests.some(
+      (sr) =>
+        sr.status === 'pending' &&
+        sr.requester_shift_id === reqShift.id &&
+        sr.target_shift_id === tgtShift.id,
+    )
+  ) {
+    throw new Error('DUPLICATE_SWAP_REQUEST');
+  }
+
+  if (
+    hasMockSwapOverlap(reqShift.employee_id, reqShift.id, tgtShift) ||
+    hasMockSwapOverlap(tgtShift.employee_id, tgtShift.id, reqShift)
+  ) {
+    throw new Error('SWAP_SCHEDULE_OVERLAP');
+  }
+
+  const beforeSchedule: ShiftSwapScheduleSnapshot = {
+    requester: {
+      employee_id: actor.id,
+      employee_code: actor.employee_code || 'NV',
+      full_name: actor.full_name || 'Nhân viên',
+      shift_id: reqShift.id,
+      starts_at: reqShift.starts_at,
+      ends_at: reqShift.ends_at,
+    },
+    target: {
+      employee_id: tgtProfile.id,
+      employee_code: tgtProfile.employee_code || 'NV',
+      full_name: tgtProfile.full_name || 'Nhân viên',
+      shift_id: tgtShift.id,
+      starts_at: tgtShift.starts_at,
+      ends_at: tgtShift.ends_at,
+    },
+  };
+
+  const afterSchedule: ShiftSwapScheduleSnapshot = {
+    requester: {
+      employee_id: actor.id,
+      employee_code: actor.employee_code || 'NV',
+      full_name: actor.full_name || 'Nhân viên',
+      shift_id: tgtShift.id,
+      starts_at: tgtShift.starts_at,
+      ends_at: tgtShift.ends_at,
+    },
+    target: {
+      employee_id: tgtProfile.id,
+      employee_code: tgtProfile.employee_code || 'NV',
+      full_name: tgtProfile.full_name || 'Nhân viên',
+      shift_id: reqShift.id,
+      starts_at: reqShift.starts_at,
+      ends_at: reqShift.ends_at,
+    },
+  };
+
+  const created: ShiftSwapRequestData = {
+    id: uid('swap'),
+    organization_id: state.organizationId,
+    requester_employee_id: actor.id,
+    target_employee_id: tgtProfile.id,
+    requester_shift_id: reqShift.id,
+    target_shift_id: tgtShift.id,
+    status: 'pending',
+    note: input.note?.trim() || null,
+    response_note: null,
+    before_schedule: beforeSchedule,
+    after_schedule: afterSchedule,
+    created_at: nowIso(),
+    responded_by: null,
+    responded_at: null,
+    executed_at: null,
+  };
+  state.shiftSwapRequests.push(created);
+  state.auditLogs.push({
+    action: 'shift_swap:requested',
+    entityType: 'shift_swap_requests',
+    entityId: created.id,
+    at: created.created_at,
+  });
+  return created;
+}
+
+export function mockRespondShiftSwap(input: {
+  swapId: string;
+  decision: 'accepted' | 'rejected';
+  note?: string;
+}): ShiftSwapRequestData {
+  const actor = requireActor();
+  const cur = nowMs();
+  const curIso = new Date(cur).toISOString();
+  const swap = state.shiftSwapRequests.find((sr) => sr.id === input.swapId);
+  if (!swap) throw new Error('SWAP_REQUEST_NOT_FOUND');
+  if (swap.target_employee_id !== actor.id) throw new Error('ONLY_TARGET_CAN_RESPOND');
+  if (swap.status !== 'pending') throw new Error('SWAP_NOT_PENDING');
+
+  if (input.decision === 'rejected') {
+    swap.status = 'rejected';
+    swap.responded_by = actor.id;
+    swap.responded_at = curIso;
+    swap.response_note = input.note?.trim() || null;
+    state.auditLogs.push({
+      action: 'shift_swap:rejected',
+      entityType: 'shift_swap_requests',
+      entityId: swap.id,
+      at: curIso,
+    });
+    return swap;
+  }
+
+  const reqActive = state.profiles.some((p) => p.id === swap.requester_employee_id && p.active);
+  const tgtActive = state.profiles.some((p) => p.id === swap.target_employee_id && p.active);
+  if (!reqActive || !tgtActive) throw new Error('EMPLOYEE_INACTIVE');
+
+  const reqShift = state.shifts.find((s) => s.id === swap.requester_shift_id);
+  const tgtShift = state.shifts.find((s) => s.id === swap.target_shift_id);
+  if (!reqShift || !tgtShift) throw new Error('SHIFT_NOT_FOUND');
+  if (
+    reqShift.employee_id !== swap.requester_employee_id ||
+    tgtShift.employee_id !== swap.target_employee_id
+  ) {
+    throw new Error('SHIFT_OWNER_CHANGED');
+  }
+  if (
+    reqShift.starts_at !== swap.before_schedule.requester.starts_at ||
+    reqShift.ends_at !== swap.before_schedule.requester.ends_at ||
+    tgtShift.starts_at !== swap.before_schedule.target.starts_at ||
+    tgtShift.ends_at !== swap.before_schedule.target.ends_at
+  ) {
+    throw new Error('SHIFT_SCHEDULE_CHANGED');
+  }
+  if (reqShift.status !== 'scheduled' || tgtShift.status !== 'scheduled') {
+    throw new Error('SHIFT_NOT_SWAPPABLE');
+  }
+  if (new Date(reqShift.starts_at).getTime() <= cur || new Date(tgtShift.starts_at).getTime() <= cur) {
+    throw new Error('SHIFT_ALREADY_STARTED');
+  }
+  if (state.attendanceEvents.some((ae) => ae.shift_id === reqShift.id || ae.shift_id === tgtShift.id)) {
+    throw new Error('SHIFT_ALREADY_PUNCHED');
+  }
+  if (isShiftInLockedPeriod(reqShift.starts_at) || isShiftInLockedPeriod(tgtShift.starts_at)) {
+    throw new Error('PAYROLL_PERIOD_LOCKED');
+  }
+  if (
+    hasMockSwapOverlap(swap.requester_employee_id, reqShift.id, tgtShift) ||
+    hasMockSwapOverlap(swap.target_employee_id, tgtShift.id, reqShift)
+  ) {
+    throw new Error('SWAP_SCHEDULE_OVERLAP');
+  }
+
+  reqShift.employee_id = swap.target_employee_id;
+  tgtShift.employee_id = swap.requester_employee_id;
+  swap.status = 'accepted';
+  swap.responded_by = actor.id;
+  swap.responded_at = curIso;
+  swap.executed_at = curIso;
+  swap.response_note = input.note?.trim() || null;
+
+  for (const other of state.shiftSwapRequests) {
+    if (
+      other.id !== swap.id &&
+      other.status === 'pending' &&
+      (other.requester_shift_id === reqShift.id ||
+        other.requester_shift_id === tgtShift.id ||
+        other.target_shift_id === reqShift.id ||
+        other.target_shift_id === tgtShift.id)
+    ) {
+      other.status = 'cancelled';
+      other.responded_by = actor.id;
+      other.responded_at = curIso;
+      other.response_note = 'Tự động hủy do một trong hai ca đã được đổi ở yêu cầu khác';
+    }
+  }
+
+  state.auditLogs.push({
+    action: 'shift_swap:accepted',
+    entityType: 'shift_swap_requests',
+    entityId: swap.id,
+    at: curIso,
+  });
+  return swap;
+}
+
+export function mockCancelShiftSwap(input: { swapId: string; note?: string }): ShiftSwapRequestData {
+  const actor = requireActor();
+  const curIso = nowIso();
+  const swap = state.shiftSwapRequests.find((sr) => sr.id === input.swapId);
+  if (!swap) throw new Error('SWAP_REQUEST_NOT_FOUND');
+  if (swap.requester_employee_id !== actor.id) throw new Error('ONLY_REQUESTER_CAN_CANCEL');
+  if (swap.status !== 'pending') throw new Error('SWAP_NOT_PENDING');
+
+  swap.status = 'cancelled';
+  swap.responded_by = actor.id;
+  swap.responded_at = curIso;
+  swap.response_note = input.note?.trim() || 'Người gửi tự hủy yêu cầu đổi ca';
+  state.auditLogs.push({
+    action: 'shift_swap:cancelled',
+    entityType: 'shift_swap_requests',
+    entityId: swap.id,
+    at: curIso,
+  });
+  return swap;
 }
 
 export function mockRefreshPayrollPeriod(periodId?: string | null): DbPayrollPeriod {
@@ -1517,7 +2024,12 @@ export interface MockAcceptanceAdapter {
   fetchShiftOvertimeRequest: (shiftId: string) => DbOvertimeRow | null;
   submitOvertimeRequest: (input: { shiftId: string; requestedMinutes: number; reason?: string }) => DbOvertimeRow;
   fetchPendingApprovals: typeof mockFetchPendingApprovals;
-  reviewApproval: (item: ApprovalItemData, approved: boolean) => void;
+  reviewApproval: (item: ApprovalItemData, approved: boolean, options?: ReviewApprovalOptions) => void;
+  fetchSwappableShifts: (fromIso?: string, toIso?: string) => SwappableShiftItem[];
+  fetchMyShiftSwaps: () => ShiftSwapRequestData[];
+  requestShiftSwap: (input: Parameters<typeof mockRequestShiftSwap>[0]) => ShiftSwapRequestData;
+  respondShiftSwap: (input: Parameters<typeof mockRespondShiftSwap>[0]) => ShiftSwapRequestData;
+  cancelShiftSwap: (input: Parameters<typeof mockCancelShiftSwap>[0]) => ShiftSwapRequestData;
   refreshPayrollPeriod: (periodId?: string | null) => DbPayrollPeriod;
   fetchCurrentPayrollPeriod: typeof mockFetchCurrentPayrollPeriod;
   fetchPayrollLines: typeof mockFetchPayrollLines;
@@ -1603,9 +2115,26 @@ export function createMockAdapter(): MockAcceptanceAdapter {
       return res;
     },
     fetchPendingApprovals: () => mockFetchPendingApprovals(),
-    reviewApproval: (item, approved) => {
-      mockReviewApproval(item, approved);
+    reviewApproval: (item, approved, options) => {
+      mockReviewApproval(item, approved, options);
       persistMockState();
+    },
+    fetchSwappableShifts: (fromIso, toIso) => mockFetchSwappableShifts(fromIso, toIso),
+    fetchMyShiftSwaps: () => mockFetchMyShiftSwaps(),
+    requestShiftSwap: (input) => {
+      const res = mockRequestShiftSwap(input);
+      persistMockState();
+      return res;
+    },
+    respondShiftSwap: (input) => {
+      const res = mockRespondShiftSwap(input);
+      persistMockState();
+      return res;
+    },
+    cancelShiftSwap: (input) => {
+      const res = mockCancelShiftSwap(input);
+      persistMockState();
+      return res;
     },
     refreshPayrollPeriod: (periodId) => {
       const res = mockRefreshPayrollPeriod(periodId);

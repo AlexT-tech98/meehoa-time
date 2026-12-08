@@ -1,17 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  cancelShiftSwap,
   fetchAttendanceForShift,
   fetchAttendanceShift,
   fetchMyExceptions,
+  fetchMyShiftSwaps,
   fetchPayrollLines,
   fetchPendingApprovals,
   fetchShiftOvertimeRequest,
   fetchShiftsForRange,
   fetchStaffProfiles,
+  fetchSwappableShifts,
   lockPayroll,
   recordAttendance,
   refreshPayrollPeriod,
   registerMockAdapter,
+  requestShiftSwap,
+  respondShiftSwap,
   reviewApproval,
   saveWeeklyShifts,
   signIn,
@@ -889,5 +894,324 @@ describe('MEEHOA TIME Recovery - Mock Acceptance Suite (TC01-TC08)', () => {
     nv1 = lines.find((l) => l.employee_id === MOCK_EMP1_ID)!;
     expect(nv1.overtime_minutes).toBe(20);
     expect(nv1.pending_minutes).toBe(240); // only missing check-out remains pending
+  });
+
+  it('TC10: Duyệt đơn separates Thiếu lượt chấm vs Tăng ca, blocks blind approval without explanation, and records audit details', async () => {
+    const orgId = getMockState().organizationId;
+    await signIn('QL01', '123456');
+    await saveWeeklyShifts(
+      orgId,
+      MOCK_OWNER_ID,
+      [
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-06T08:00:00+07:00',
+          ends_at: '2026-12-06T12:00:00+07:00',
+          note: 'Ca thiếu check-out không giải trình',
+        },
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-05T08:00:00+07:00',
+          ends_at: '2026-12-05T12:00:00+07:00',
+          note: 'Ca tăng ca 20 phút',
+        },
+      ],
+      '2026-12-01T00:00:00+07:00',
+      '2026-12-10T23:59:59+07:00',
+      [MOCK_EMP1_ID],
+    );
+    await signOut();
+
+    await signIn('NV01', '123456');
+    setMockNow('2026-12-05T08:00:00+07:00');
+    const otShift = await fetchAttendanceShift(MOCK_EMP1_ID);
+    await recordAttendance({
+      organizationId: orgId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: otShift!.id,
+      event: 'check_in',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    setMockNow('2026-12-05T12:20:00+07:00');
+    await recordAttendance({
+      organizationId: orgId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: otShift!.id,
+      event: 'check_out',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    await submitOvertimeRequest({
+      shiftId: otShift!.id,
+      requestedMinutes: 20,
+      reason: 'Ở lại gói hoa giao trễ',
+    });
+
+    // Shift with check-in only -> missing check-out without any explanation
+    setMockNow('2026-12-06T08:00:00+07:00');
+    const missingShift = await fetchAttendanceShift(MOCK_EMP1_ID);
+    const rawIn = await recordAttendance({
+      organizationId: orgId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: missingShift!.id,
+      event: 'check_in',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    await signOut();
+
+    await signIn('QL01', '123456');
+    setMockNow('2026-12-06T16:00:00+07:00');
+    await refreshPayrollPeriod();
+
+    const items = await fetchPendingApprovals(orgId);
+    const missingItem = items.find((i) => i.category === 'missing_punch' && i.shiftId === missingShift!.id)!;
+    const otItem = items.find((i) => i.category === 'overtime' && i.shiftId === otShift!.id)!;
+
+    expect(missingItem).toBeDefined();
+    expect(missingItem.sourceKind).toBe('auto_alert');
+    expect(missingItem.hasExplanation).toBe(false);
+    expect(missingItem.reason).toBe('Chưa có giải trình');
+    expect(missingItem.actualTimes).toContain('Vào 08:00');
+    expect(missingItem.actualTimes).toContain('Chưa chấm ra');
+
+    expect(otItem).toBeDefined();
+    expect(otItem.sourceKind).toBe('overtime_request');
+    expect(otItem.proposedMinutes).toBe(20);
+
+    // Blind approval without explicit hours must fail and NOT auto-credit scheduled shift
+    await expect(
+      reviewApproval(missingItem, true, MOCK_OWNER_ID, orgId),
+    ).rejects.toThrow('EXPLICIT_PAYABLE_CONFIRMATION_REQUIRED');
+    expect(getMockState().shifts.find((s) => s.id === missingShift!.id)!.regular_minutes).toBe(0);
+
+    // Explicit manual confirmation (180 mins) succeeds, keeps raw check-in intact, records reviewer + time
+    await reviewApproval(missingItem, true, MOCK_OWNER_ID, orgId, {
+      confirmedMinutes: 180,
+      reviewNote: 'Xác nhận 3h theo camera',
+    });
+    const updatedMissingShift = getMockState().shifts.find((s) => s.id === missingShift!.id)!;
+    expect(updatedMissingShift.regular_minutes).toBe(180);
+    expect(getMockState().attendanceEvents.find((e) => e.id === rawIn.id)!.occurred_at).toBe(
+      rawIn.occurred_at,
+    );
+
+    // Approve 20 mins OT with audit note
+    await reviewApproval(otItem, true, MOCK_OWNER_ID, orgId, {
+      approvedMinutes: 20,
+      reviewNote: 'Duyệt 20p OT giao đơn',
+    });
+
+    const refreshed = await fetchPendingApprovals(orgId);
+    const doneMissing = refreshed.find((i) => i.id === missingItem.id)!;
+    const doneOt = refreshed.find((i) => i.id === otItem.id)!;
+    expect(doneMissing.status).toBe('approved');
+    expect(doneMissing.reviewedByName).toContain('QL01');
+    expect(doneMissing.reviewedAt).toBeTruthy();
+    expect(doneMissing.reviewNote).toBe('Xác nhận 3h theo camera');
+    expect(doneOt.status).toBe('approved');
+    expect(doneOt.approvedMinutes).toBe(20);
+    expect(doneOt.reviewedByName).toContain('QL01');
+    expect(doneOt.reviewNote).toBe('Duyệt 20p OT giao đơn');
+  });
+
+  it('TC11: Mutual Đổi ca supports accept, reject, cancel, overnight overlap, started/punched rejection, and competing requests without entering Duyệt đơn', async () => {
+    const orgId = getMockState().organizationId;
+    setMockNow('2026-12-09T09:00:00+07:00');
+    await signIn('QL01', '123456');
+    await saveWeeklyShifts(
+      orgId,
+      MOCK_OWNER_ID,
+      [
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-10T08:00:00+07:00',
+          ends_at: '2026-12-10T12:00:00+07:00',
+          note: 'Ca sáng NV01 10/12',
+        },
+        {
+          employee_id: MOCK_EMP2_ID,
+          location_id: null,
+          starts_at: '2026-12-10T12:00:00+07:00',
+          ends_at: '2026-12-10T16:00:00+07:00',
+          note: 'Ca chiều NV02 10/12',
+        },
+        {
+          employee_id: MOCK_OWNER_ID,
+          location_id: null,
+          starts_at: '2026-12-10T16:00:00+07:00',
+          ends_at: '2026-12-10T20:00:00+07:00',
+          note: 'Ca tối QL01 10/12',
+        },
+        // Reject / Cancel pair on 11/12
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-11T08:00:00+07:00',
+          ends_at: '2026-12-11T12:00:00+07:00',
+          note: 'Ca sáng NV01 11/12',
+        },
+        {
+          employee_id: MOCK_EMP2_ID,
+          location_id: null,
+          starts_at: '2026-12-11T13:00:00+07:00',
+          ends_at: '2026-12-11T17:00:00+07:00',
+          note: 'Ca chiều NV02 11/12',
+        },
+        // Overnight overlap pair: NV02 has overnight 12/12 22:00 -> 13/12 06:00, NV01 has 13/12 05:00 -> 09:00 AND another 13/12 10:00 -> 14:00
+        {
+          employee_id: MOCK_EMP2_ID,
+          location_id: null,
+          starts_at: '2026-12-12T22:00:00+07:00',
+          ends_at: '2026-12-13T06:00:00+07:00',
+          note: 'Ca qua đêm NV02',
+        },
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-13T05:00:00+07:00',
+          ends_at: '2026-12-13T09:00:00+07:00',
+          note: 'Ca sớm trùng qua đêm',
+        },
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-13T10:00:00+07:00',
+          ends_at: '2026-12-13T14:00:00+07:00',
+          note: 'Ca trưa NV01 13/12',
+        },
+      ],
+      '2026-12-09T00:00:00+07:00',
+      '2026-12-15T23:59:59+07:00',
+      [MOCK_OWNER_ID, MOCK_EMP1_ID, MOCK_EMP2_ID],
+    );
+    await signOut();
+
+    const findShiftByNote = (note: string) =>
+      getMockState().shifts.find((s) => s.note === note)!;
+
+    const s10Morning = findShiftByNote('Ca sáng NV01 10/12');
+    const s10Afternoon = findShiftByNote('Ca chiều NV02 10/12');
+    const s10Evening = findShiftByNote('Ca tối QL01 10/12');
+    const s11Morning = findShiftByNote('Ca sáng NV01 11/12');
+    const s11Afternoon = findShiftByNote('Ca chiều NV02 11/12');
+    const sOvernight = findShiftByNote('Ca qua đêm NV02');
+    const s13Noon = findShiftByNote('Ca trưa NV01 13/12');
+
+    // Competing requests targeting s10Afternoon from NV01 and QL01 -> accept NV01 auto-cancels QL01
+    await signIn('NV01', '123456');
+    const listForNv1 = await fetchSwappableShifts();
+    expect(listForNv1.length).toBeGreaterThanOrEqual(7);
+    const swapWin = await requestShiftSwap({
+      requesterShiftId: s10Morning.id,
+      targetShiftId: s10Afternoon.id,
+      note: 'Đổi sáng sang chiều thứ 5',
+    });
+    // While pending, original owners unchanged and swap NOT in Duyệt đơn
+    expect(getMockState().shifts.find((s) => s.id === s10Morning.id)!.employee_id).toBe(MOCK_EMP1_ID);
+    expect(getMockState().shifts.find((s) => s.id === s10Afternoon.id)!.employee_id).toBe(MOCK_EMP2_ID);
+    await signOut();
+
+    await signIn('QL01', '123456');
+    const approvalsBefore = await fetchPendingApprovals(orgId);
+    expect(approvalsBefore.some((a) => a.id === swapWin.id)).toBe(false);
+    const swapCompeting = await requestShiftSwap({
+      requesterShiftId: s10Evening.id,
+      targetShiftId: s10Afternoon.id,
+      note: 'Yêu cầu cạnh tranh cùng ca chiều',
+    });
+    await signOut();
+
+    // NV02 accepts NV01's request -> shifts swap atomically, competing request cancelled automatically
+    await signIn('NV02', '123456');
+    const accepted = await respondShiftSwap({ swapId: swapWin.id, decision: 'accepted' });
+    expect(accepted.status).toBe('accepted');
+    expect(accepted.responded_by).toBe(MOCK_EMP2_ID);
+    expect(accepted.executed_at).toBeTruthy();
+    expect(getMockState().shifts.find((s) => s.id === s10Morning.id)!.employee_id).toBe(MOCK_EMP2_ID);
+    expect(getMockState().shifts.find((s) => s.id === s10Afternoon.id)!.employee_id).toBe(MOCK_EMP1_ID);
+    expect(getMockState().attendanceEvents.length).toBe(0);
+
+    // Trying to respond to competing request fails with SWAP_NOT_PENDING
+    await expect(
+      respondShiftSwap({ swapId: swapCompeting.id, decision: 'accepted' }),
+    ).rejects.toThrow('SWAP_NOT_PENDING');
+    await signOut();
+
+    // Reject flow keeps schedules unchanged
+    await signIn('NV01', '123456');
+    const swapReject = await requestShiftSwap({
+      requesterShiftId: s11Morning.id,
+      targetShiftId: s11Afternoon.id,
+    });
+    await signOut();
+    await signIn('NV02', '123456');
+    const rejected = await respondShiftSwap({ swapId: swapReject.id, decision: 'rejected' });
+    expect(rejected.status).toBe('rejected');
+    expect(getMockState().shifts.find((s) => s.id === s11Morning.id)!.employee_id).toBe(MOCK_EMP1_ID);
+    expect(getMockState().shifts.find((s) => s.id === s11Afternoon.id)!.employee_id).toBe(MOCK_EMP2_ID);
+    await signOut();
+
+    // Cancel flow keeps schedules unchanged
+    await signIn('NV01', '123456');
+    const swapCancel = await requestShiftSwap({
+      requesterShiftId: s11Morning.id,
+      targetShiftId: s11Afternoon.id,
+    });
+    const cancelled = await cancelShiftSwap({ swapId: swapCancel.id });
+    expect(cancelled.status).toBe('cancelled');
+    expect(getMockState().shifts.find((s) => s.id === s11Morning.id)!.employee_id).toBe(MOCK_EMP1_ID);
+
+    // Overnight overlap blocked: NV01 giving s13Noon (10:00-14:00) for NV02's sOvernight (22:00-06:00+1) overlaps NV01's 05:00-09:00 shift
+    await expect(
+      requestShiftSwap({ requesterShiftId: s13Noon.id, targetShiftId: sOvernight.id }),
+    ).rejects.toThrow('SWAP_SCHEDULE_OVERLAP');
+
+    // Punched shift rejection: inject a check_in on s11Morning -> request rejected with SHIFT_ALREADY_PUNCHED
+    getMockState().attendanceEvents.push({
+      id: 'punch-s11',
+      organization_id: orgId,
+      employee_id: MOCK_EMP1_ID,
+      shift_id: s11Morning.id,
+      event: 'check_in',
+      occurred_at: '2026-12-11T08:00:00+07:00',
+      client_occurred_at: '2026-12-11T08:00:00+07:00',
+      latitude: SHOP_LAT,
+      longitude: SHOP_LNG,
+      accuracy_meters: 10,
+      distance_meters: 5,
+      within_geofence: true,
+      device_id: 'dev',
+      idempotency_key: 'idem-s11',
+      user_agent: 'vitest',
+      exception_note: null,
+    });
+    await expect(
+      requestShiftSwap({ requesterShiftId: s11Morning.id, targetShiftId: s11Afternoon.id }),
+    ).rejects.toThrow('SHIFT_ALREADY_PUNCHED');
+
+    // Started shift rejection: advance clock past s11Afternoon start time
+    setMockNow('2026-12-11T13:15:00+07:00');
+    await expect(
+      requestShiftSwap({ requesterShiftId: s10Afternoon.id, targetShiftId: s11Afternoon.id }),
+    ).rejects.toThrow('SHIFT_ALREADY_STARTED');
+
+    const mySwaps = await fetchMyShiftSwaps(orgId);
+    expect(mySwaps.length).toBe(3);
+    expect(mySwaps.some((s) => s.id === swapCompeting.id)).toBe(false);
+    await signOut();
+
+    await signIn('QL01', '123456');
+    const orgSwaps = await fetchMyShiftSwaps(orgId);
+    expect(orgSwaps.length).toBe(4);
+    expect(orgSwaps.find((s) => s.id === swapCompeting.id)?.status).toBe('cancelled');
+    expect((await fetchPendingApprovals(orgId)).some((a) => a.id === swapCompeting.id)).toBe(false);
   });
 });

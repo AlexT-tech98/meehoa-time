@@ -1,7 +1,7 @@
 # MEEHOA TIME — Hướng dẫn Khôi phục, Thử nghiệm iPhone & Bàn giao Triển khai
 
 > **Kết luận trạng thái hiện tại:** **CHƯA SẴN SÀNG DEPLOY**  
-> 1. **Kho Supabase sạch (`MEEHOA TIME` / `kuawjxyzmbdnrrzbadob`):** **ĐÃ DỰNG, KHỚP LỊCH SỬ `7/7` & ĐẠT E2E BẰNG TÀI KHOẢN GIẢ** (`202609160001` → `202612070001`, 2 Edge Functions `ACTIVE`, kịch bản `T1–T6` + đối chiếu lương VND + khóa kỳ).  
+> 1. **Kho Supabase sạch (`MEEHOA TIME` / `kuawjxyzmbdnrrzbadob`):** **ĐÃ DỰNG, KHỚP LỊCH SỬ `8/8` & ĐẠT E2E BẰNG TÀI KHOẢN GIẢ** (`202609160001` → `202612090001`, `17/17` bảng bật RLS, 2 Edge Functions `ACTIVE`, kịch bản `T1–T6`, đối chiếu lương VND, khóa kỳ, `Duyệt đơn` rõ nghĩa và `Đổi ca` 2 chiều).  
 > 2. **iPhone Safari tại tiệm:** **Đã đạt phần ngoài vùng** (anh đã thử thực tế ngoài vùng `120m` và hệ thống báo **`Ngoài phạm vi`**); **CHƯA ĐẠT phần trong vùng `120m`** (chưa thử check-in → check-out → tải lại trên bản nối kho thật tại tiệm).  
 > 3. **Chính sách tiền công chưa chốt (3 mục):** Chủ tiệm đã chốt **lương theo giờ** cho luồng vận hành hiện tại; **3 mục hệ số ngày lễ, hệ số tăng ca (OT), cách trả phần phút lẻ sau duyệt OT** hiện chỉ dùng số thử nghiệm, cần chốt trước khi tính lương thật.  
 > 4. **Phạm vi bảo toàn:** **Chưa thay đổi** DNS `meehoasg.com`, cài đặt GitHub Pages `chamcong.meehoasg.com`, nhánh `main` (`62cd2d5`), hay nhóm `meehoasgg` / kho OPS (`zxnfhshnavbmvdthrmrd`).
@@ -15,7 +15,7 @@
 | **Bản thử riêng nối kho sạch (dùng để test tại tiệm):** `https://meehoa-time-staging.meehoasg.workers.dev/` | Nối **trực tiếp** `meehoa-time-clean` (`kuawjxyzmbdnrrzbadob`, **không mock**) | Khóa **Cloudflare Access** (`MEEHOA Owner Only`, OTP qua `workjocelyn7@gmail.com`; truy cập chưa xác thực trả `HTTP/2 302`) | **Dùng bản này để anh thử trong vùng `120m` trên iPhone.** Đã xếp sẵn 4 ca giả cho `NVTEST` (`08/12–11/12`). |
 | **Bản xem thử HTTPS mock cũ:** `https://meehoa-time-preview.pages.dev/` | Chế độ mock (`VITE_MOCK_ACCEPTANCE=1`, chỉ lưu trong trình duyệt) | Cloudflare Pages (chỉ dữ liệu giả) | Chỉ dùng test giao diện offline/mock trước đây; **không dùng cho đợt kiểm thử nối kho lần này.** |
 | **Kho test nội bộ trên `kuawjxyzmbdnrrzbadob`** | Tổ chức E2E (`QL01`/`NV01`/`NV02`) đã khóa kỳ `2026-12-01..2026-12-31` | RLS chặt theo tổ chức | Giữ nguyên làm bằng chứng đối chiếu `T1–T6`. |
-| **Tổ chức thử iPhone trên `kuawjxyzmbdnrrzbadob`** | **`MEEHOA TIME - Thử nghiệm iPhone`** (`QLTEST`, `NVTEST`, kỳ `2026-12` đang mở) | RLS tách biệt hoàn toàn với `QL01` & OPS | Phục vụ test Safari iPhone tại tiệm ghi nhận vào Postgres thật. |
+| **Tổ chức thử iPhone trên `kuawjxyzmbdnrrzbadob`** | **`MEEHOA TIME - Thử nghiệm iPhone`** (`QLTEST`, `NVTEST` với 4 ca `08/12–11/12`, cùng nhóm tài khoản thử `NVLINH`, `NVMAI`, `NVAN` cho luồng Duyệt đơn/Đổi ca; kỳ `2026-12` đang mở) | RLS tách biệt hoàn toàn với `QL01` & OPS | Phục vụ test Safari iPhone tại tiệm và E2E duyệt/đổi ca ghi nhận vào Postgres thật. |
 
 ---
 
@@ -38,19 +38,20 @@
 
 ---
 
-## 3. Lỗi đóng gói thực tế đã phát hiện & xử lý ở `lib/supabase.ts`
+## 3. Lỗi đóng gói & điều hướng đã xử lý trên bản nối kho thật
 
-Trong lúc dựng và chạy thử bản static nối kho thật (`npm run build:static`), phát hiện **`lib/supabase.ts` trước đây kiểm tra `'env' in import.meta`**, khiến trình duyệt khi tải ES module trả kết quả `false` và báo lỗi **`"Supabase chưa được cấu hình"`** dù lúc build đã truyền `VITE_SUPABASE_URL` và `VITE_SUPABASE_ANON_KEY`.
-- **Đã sửa:** cập nhật `lib/supabase.ts` đọc trực tiếp `import.meta.env?.VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `VITE_SUPABASE_PUBLISHABLE_KEY` (Vite inline tĩnh trực tiếp vào bundle sản xuất).
-- **Đã kiểm chứng lại:** sau khi build lại và deploy phiên bản mới (`9c14b055`), xác minh bundle không còn chuỗi `'env' in import.meta` và không chứa `mock-acceptance-store`; đăng nhập `NVTEST` trên bundle này gọi `employee-login` tới `kuawjxyzmbdnrrzbadob` thành công (`HTTP 200`) và tải đúng 4 ca xếp sẵn.
+1. **Lỗi nạp biến môi trường (`lib/supabase.ts`):** trước đây kiểm tra `'env' in import.meta`, khiến bản tĩnh `build:static` báo `"Supabase chưa được cấu hình"`. Đã sửa sang đọc trực tiếp `import.meta.env?.VITE_*`; xác minh bundle không còn `'env' in import.meta` và không chứa `mock-acceptance-store`.
+2. **Làm rõ màn hình `Duyệt đơn` (`ApprovalsTab`, `data-service.ts`, `202612090001`):** tách riêng `Thiếu lượt chấm`, `Tăng ca` và `Lịch sử đã xử lý`; hiển thị người gửi, ngày, ca lịch, giờ vào/ra thực tế gốc và tác động giờ công; phân biệt `Cảnh báo tự động từ hệ thống` với giải trình/đơn OT nhân viên; hiển thị rõ `Chưa có giải trình` và chặn duyệt mù (`EXPLICIT_PAYABLE_CONFIRMATION_REQUIRED`), không tự cộng đủ ca; thay `"Duyệt & Cộng Payable"` bằng `Xem & xác nhận giờ công` và `Duyệt <phút> phút tăng ca`; giữ nguyên giờ chấm gốc và lưu người duyệt, thời điểm, ghi chú.
+3. **Chức năng `Đổi ca` 2 chiều trong `Lịch làm` (`ScheduleTab`, `shift_swap_requests`, `202612090001`):** hoán đổi trực tiếp 2 ca đã xếp giữa 2 nhân viên (không có làm thay 1 chiều, không cần quản lý duyệt, không vào `Duyệt đơn`); hiển thị rõ lịch TRƯỚC/SAU; giữ nguyên lịch khi chờ/từ chối/hủy; khi đồng ý khóa transaction kiểm tra lại đúng người, đúng giờ, chưa bắt đầu, chưa chấm công, không trùng lịch (kể cả ca qua đêm) và tự hủy yêu cầu cạnh tranh; lưu lịch trước/sau, người đồng ý và thời điểm đổi.
+4. **Sửa race condition reset tab sau đăng nhập (`app/page.tsx`):** gắn `loadedUserIdRef` và bỏ qua `TOKEN_REFRESHED` để `checkAuthAndLoad()` chỉ gán tab mặc định một lần khi chuyển tài khoản, không đẩy người dùng quay lại `Tổng quan` khi chuyển sang `Duyệt đơn` hay `Lịch làm`. Phiên bản staging hiện tại là **`61db222d-1747-4994-a6d7-960e5b66fec7`** trên `meehoa-time-staging.meehoasg.workers.dev`.
 
 ---
 
-## 4. Đối chiếu cấu trúc, lịch sử cài đặt `7/7` & lưu trữ mã nguồn
+## 4. Đối chiếu cấu trúc, lịch sử cài đặt `8/8` & lưu trữ mã nguồn
 
-- **Lưu trữ bản mã đã kiểm thử:** Toàn bộ mã nguồn, 7 file SQL migration và báo cáo nghiệm thu được lưu công khai/kiểm soát phiên bản trên nhánh **`fix/meehoa-time-recovery`** của repo `https://github.com/AlexT-tech98/meehoa-time` (chưa merge vào `main`).
-- **Đối chiếu lịch sử cài đặt để lần sau KHÔNG chạy lại 7 bước đã cài:**
-  - Bảng `supabase_migrations.schema_migrations` trên `kuawjxyzmbdnrrzbadob` đã được căn khớp **1:1** với tiền tố 7 file trong `supabase/migrations/`:
+- **Lưu trữ bản mã đã kiểm thử:** Toàn bộ mã nguồn, `8` file SQL migration và báo cáo nghiệm thu được lưu kiểm soát phiên bản trên nhánh **`fix/meehoa-time-recovery`** của repo `https://github.com/AlexT-tech98/meehoa-time` (chưa merge vào `main`).
+- **Đối chiếu lịch sử cài đặt để lần sau KHÔNG chạy lại 8 bước đã cài:**
+  - Bảng `supabase_migrations.schema_migrations` trên `kuawjxyzmbdnrrzbadob` đã được căn khớp **1:1** với tiền tố 8 file trong `supabase/migrations/`:
     1. `202609160001` — `202609160001_initial_schema`
     2. `202609160002` — `202609160002_functions`
     3. `202609160003` — `202609160003_v1_complete_schema`
@@ -58,8 +59,9 @@ Trong lúc dựng và chạy thử bản static nối kho thật (`npm run build
     5. `202610020002` — `202610020002_staff_compensation_history`
     6. `202610020003` — `202610020003_exception_payable_review`
     7. `202612070001` — `202612070001_recovery_production_readiness`
-  - **Cấu trúc đã đối chiếu:** `16/16` bảng `public` đã bật RLS (`relrowsecurity = true`), view `public.payroll_fund_realtime` bật `{security_invoker=true}`, `5` trigger bảo vệ bất biến (`shifts` và `payroll_*`), `1` hàm `public.capture_attendance` duy nhất (9 tham số), `9` hàm nội bộ trong schema `private`, và 2 Edge Functions `ACTIVE` (`employee-login` `verify_jwt: false`, `admin-staff` `verify_jwt: true`).
-  - Nhờ khớp `version` 1:1, lần triển khai sau bằng `supabase db push` (hoặc tạo migration mới `> 202612070001` khi chốt 3 hệ số lương) sẽ nhận diện đủ `7/7` và **chỉ chạy phần bổ sung mới**, không chạy lại 7 bước đã cài.
+    8. `202612090001` — `202612090001_approvals_and_shift_swap`
+  - **Cấu trúc đã đối chiếu:** `17/17` bảng `public` đã bật RLS (`relrowsecurity = true`, gồm bảng mới `public.shift_swap_requests`), view `public.payroll_fund_realtime` bật `{security_invoker=true}`, `5` trigger bảo vệ bất biến (`shifts` và `payroll_*`), `1` hàm `public.capture_attendance` duy nhất (9 tham số), `5` RPC mới/cập nhật (`confirm_exception_payable`, `list_swappable_shifts`, `request_shift_swap`, `respond_shift_swap`, `cancel_shift_swap`), `9` hàm nội bộ trong schema `private`, và 2 Edge Functions `ACTIVE` (`employee-login` `verify_jwt: false`, `admin-staff` `verify_jwt: true`).
+  - Nhờ khớp `version` 1:1, lần triển khai sau bằng `supabase db push` (hoặc tạo migration mới `> 202612090001` khi chốt 3 hệ số lương) sẽ nhận diện đủ `8/8` và **chỉ chạy phần bổ sung mới**, không chạy lại 8 bước đã cài.
 
 ---
 

@@ -1,8 +1,8 @@
 # MEEHOA TIME — Báo cáo Kiểm chứng Kỹ thuật & Nghiệm thu (Hosted Supabase + Staging HTTPS + Local)
 
 > **Kết luận trạng thái:** **CHƯA SẴN SÀNG DEPLOY**  
-> - **Supabase sạch (`MEEHOA TIME` / `meehoa-time-clean` `kuawjxyzmbdnrrzbadob`):** **ĐẠT E2E + KHỚP LỊCH SỬ `7/7`** (`202609160001` → `202612070001`, 2 Edge Functions `ACTIVE`, `T1–T6` + đối chiếu tiền công VND + khóa kỳ, cộng tổ chức thử iPhone `NVTEST`/`QLTEST` với 4 ca xếp sẵn).  
-> - **Bản thử HTTPS riêng nối kho thật (`https://meehoa-time-staging.meehoasg.workers.dev/`):** Đã deploy trên Cloudflare Workers + khóa Cloudflare Access (`workjocelyn7@gmail.com`, trả `302`), đã phát hiện và sửa xong lỗi nạp cấu hình `lib/supabase.ts` trên bundle tĩnh, xác minh đăng nhập `NVTEST` (`HTTP 200`) tải đúng ca thật trên kho và chặn ngoài `120m` không lưu công (`0` dòng `attendance_events`).  
+> - **Supabase sạch (`MEEHOA TIME` / `meehoa-time-clean` `kuawjxyzmbdnrrzbadob`):** **ĐẠT E2E + KHỚP LỊCH SỬ `8/8`** (`202609160001` → `202612090001`, `17/17` bảng bật RLS, 2 Edge Functions `ACTIVE`, `T1–T6`, `Duyệt đơn` tách mục & xác nhận giờ công rõ ràng, `Đổi ca` 2 chiều trong `Lịch làm`, đối chiếu tiền công VND + khóa kỳ, cộng tổ chức thử iPhone `NVTEST`/`QLTEST` giữ nguyên 4 ca xếp sẵn).  
+> - **Bản thử HTTPS riêng nối kho thật (`https://meehoa-time-staging.meehoasg.workers.dev/`):** Đã cập nhật & deploy phiên bản **`61db222d-1747-4994-a6d7-960e5b66fec7`** trên Cloudflare Workers + khóa Cloudflare Access (`workjocelyn7@gmail.com`, trả `HTTP/2 302`); kiểm tra giao diện di động `390×844` trên bản tĩnh nối `kuawjxyzmbdnrrzbadob` xác nhận không tràn ngang (`390/390`) ở cả `Duyệt đơn` (`QLTEST`) và `Đổi ca` (`NVMAI`).  
 > - **iPhone Safari tại tiệm:** Anh đã xác minh **ngoài vùng báo `"Ngoài phạm vi"`**; **trong vùng `120m` (check-in → check-out → tải lại trang) CHƯA THỬ.**  
 > - **Chính sách lương còn mở (3 mục):** Đã chốt lương theo giờ; còn **3 mục hệ số ngày lễ / hệ số tăng ca / cách trả phút lẻ sau duyệt OT** mới dùng số thử nghiệm (`1.5×`, phút chính xác, `holiday_amount = 0`).
 
@@ -12,11 +12,13 @@
 
 | Phạm vi kiểm tra | Môi trường thực tế | Kết quả xác minh | Phần còn thiếu / lưu ý |
 |---|---|---|---|
-| **Ngoài vùng `120m` trên bản nối kho thật** | (1) RPC `capture_attendance` trên `kuawjxyzmbdnrrzbadob` với token `NVTEST` + tọa độ `(10.805, 106.715)`<br>(2) UI staging (`lib/supabase.ts` đã sửa) đăng nhập `NVTEST` thật qua `employee-login` (`HTTP 200`)<br>(3) Phản hồi thực tế của anh trên Safari iPhone | (1) Server trả lỗi `OUTSIDE_GEOFENCE`, bảng `attendance_events` của `NVTEST` giữ **`0` dòng**, cả 4 ca giữ `scheduled`<br>(2) UI nạp đúng ca `22:00 — 01:00 (+1 ngày)` từ `kuawjxyzmbdnrrzbadob`; khi WebView không lấy được GPS báo timeout và ghi **`0` dòng** vào kho<br>(3) Anh xác nhận trên Safari iPhone ngoài vùng báo **`Ngoài phạm vi`** | Môi trường sandbox `webview_browser` chặn API giả lập GPS (`setGeolocation`/`addInitScript`/`evaluate`), nên cần anh bấm thử **trong vùng `120m`** trực tiếp trên Safari iPhone tại `meehoa-time-staging` |
-| **Giới hạn truy cập bản thử riêng** | `https://meehoa-time-staging.meehoasg.workers.dev/` (Cloudflare Access app `6bc192e4-...`, policy `MEEHOA Owner Only`) | `curl -sSI` trả **`HTTP/2 302`** chuyển hướng về Cloudflare Access (`workjocelyn7@gmail.com`) | Người ngoài không vào được app thử |
-| **Đối chiếu cấu trúc & lịch sử `7/7`** | `kuawjxyzmbdnrrzbadob` (Postgres `17.12.0.002`) | `list_migrations` khớp **1:1** `202609160001..202612070001`; `16/16` bảng bật RLS; view `payroll_fund_realtime` bật `{security_invoker=true}`; `5` trigger; `1` `capture_attendance`; `0` lỗi Security Advisor | `2` WARN (8 RPC `SECURITY DEFINER` cho `authenticated`, tắt `auth_leaked_password_protection`) |
-| **Trọn luồng Supabase Hosted (`T1–T6`)** | Tổ chức E2E (`QL01`/`NV01`/`NV02`) trên `kuawjxyzmbdnrrzbadob` | **Đạt 100% (`T1–T6`)**: `NV01` = **`212.500đ`**, `NV02` = **`240.000đ`** (gồm `240p` `holiday_minutes`), RLS cô lập hoàn toàn, khóa kỳ chặn đủ 5 thao tác sửa | Dữ liệu & tài khoản giả, kỳ test `2026-12` của `QL01` đã khóa |
-| **Unit test, Lint & TypeScript** | `npm test` (`vitest`), `npm run lint` (`oxlint`), `npx tsc --noEmit` | **40/40 PASS**, `0 errors / 0 warnings`, `tsc` thoát `0` | Chạy sau lần sửa `lib/supabase.ts` và tài liệu |
+| **Ngoài vùng `120m` trên bản nối kho thật** | (1) RPC `capture_attendance` trên `kuawjxyzmbdnrrzbadob` với token `NVTEST` + tọa độ `(10.805, 106.715)`<br>(2) UI staging (`lib/supabase.ts` đã sửa) đăng nhập `NVTEST` thật qua `employee-login` (`HTTP 200`)<br>(3) Phản hồi thực tế của anh trên Safari iPhone | (1) Server trả lỗi `OUTSIDE_GEOFENCE`, bảng `attendance_events` của `NVTEST` giữ **`0` dòng**, cả 4 ca giữ `scheduled`<br>(2) UI nạp đúng ca từ `kuawjxyzmbdnrrzbadob`; khi WebView không lấy được GPS báo timeout và ghi **`0` dòng** vào kho<br>(3) Anh xác nhận trên Safari iPhone ngoài vùng báo **`Ngoài phạm vi`** | Cần anh bấm thử **trong vùng `120m`** trực tiếp trên Safari iPhone tại `meehoa-time-staging` |
+| **Giới hạn truy cập bản thử riêng** | `https://meehoa-time-staging.meehoasg.workers.dev/` (Cloudflare Access `MEEHOA Owner Only`) | `curl -sSI` sau deploy `61db222d-1747-4994-a6d7-960e5b66fec7` trả **`HTTP/2 302`** chuyển hướng về Cloudflare Access (`workjocelyn7@gmail.com`) | Người ngoài không vào được app thử |
+| **Đối chiếu cấu trúc & lịch sử `8/8`** | `kuawjxyzmbdnrrzbadob` (Postgres `17.12.0.002`) | `list_migrations` khớp **1:1** `202609160001..202612090001`; `17/17` bảng bật RLS (`public.shift_swap_requests` bật RLS + Realtime); `5` RPC mới/cập nhật (`confirm_exception_payable`, `list_swappable_shifts`, `request_shift_swap`, `respond_shift_swap`, `cancel_shift_swap`) | `0` lỗi Security Advisor, `2` cảnh báo mức WARN (`13` RPC `SECURITY DEFINER` cho `authenticated`, tắt `auth_leaked_password_protection`) |
+| **E2E `Duyệt đơn` & `Đổi ca` trên kho thật** | Tổ chức 2 trên `kuawjxyzmbdnrrzbadob` (`QLTEST`, `NVLINH`, `NVMAI`, `NVAN`; giữ nguyên `NVTEST` `4/4` ca `scheduled`, `0` events) | **Đạt 100% trên Postgres thật**: chặn duyệt mù khi thiếu giải trình (`EXPLICIT_PAYABLE_CONFIRMATION_REQUIRED`, `EXPLICIT_PAYABLE_REQUIRED`), xác nhận `180p` giữ nguyên check-in gốc + lưu người duyệt; `Đổi ca` đồng ý hoán đổi 2 ca nguyên tử, từ chối & hủy giữ nguyên lịch, cạnh tranh cùng ca tự hủy (`SWAP_NOT_PENDING`), trùng ca qua đêm bị chặn cả lúc gửi & trước lúc đồng ý (`SWAP_SCHEDULE_OVERLAP`), ca đã bắt đầu (`SHIFT_ALREADY_STARTED`) & đã chấm (`SHIFT_ALREADY_PUNCHED`) bị chặn, kiểm tra RLS | Dùng tài khoản & ca thử nghiệm tổng hợp trong tổ chức 2 |
+| **Giao diện di động `390×844`** | Headless Chrome `390×844` trên bundle tĩnh `index-DSgzcRM7.js` nối trực tiếp `kuawjxyzmbdnrrzbadob` | **`390/390` (`0` tràn ngang)** ở cả 5 màn hình: `QLTEST` `Thiếu lượt chấm` (`Chưa có giải trình`, giờ vào gốc, `Xem & xác nhận giờ công`, input để trống mặc định), `Tăng ca` (`Duyệt 20 phút tăng ca`), `Lịch sử đã xử lý`, và `NVMAI` `Lịch làm` (`Đổi ca`, thẻ TRƯỚC/SAU, hộp thoại 2 chiều) | Chưa bấm duyệt/đổi trực tiếp trên Safari iPhone thật ngoài tiệm |
+| **Trọn luồng Supabase Hosted (`T1–T6`)** | Tổ chức E2E (`QL01`/`NV01`/`NV02`) trên `kuawjxyzmbdnrrzbadob` | **Đạt 100% (`T1–T6`)**: `NV01` = **`212.500đ`**, `NV02` = **`240.000đ`** (gồm `240p` `holiday_minutes`), RLS cô lập hoàn toàn (`5` ca / `8` events nguyên vẹn) | Kỳ test `2026-12` của `QL01` đã khóa |
+| **Unit test, Lint & TypeScript** | `npm test` (`vitest`), `npm run lint` (`oxlint`), `npx tsc --noEmit` | **42/42 PASS**, `0 errors / 0 warnings`, `tsc` thoát `0` | Chạy sau lần sửa cuối |
 
 ---
 
@@ -38,8 +40,11 @@ Toàn bộ dữ liệu dưới đây chạy bằng **tài khoản giả (`QL01`,
 
 ---
 
-## 3. Chi tiết Vitest (`40/40 PASS`)
+## 3. Chi tiết Vitest (`42/42 PASS`)
 
 - **`tests/time-engine.test.ts` (25/25 PASS):** đi trễ 4p đủ ca (`240p`), đi trễ 4p + về sớm 20p (`216p`), ca 4h + ra muộn 20p giữ nguyên công thường `240p` và thông báo cảnh báo OT đúng từng chữ.
-- **`tests/data-service.test.ts` (6/6 PASS):** kiểm tra tầng dịch vụ & chống rò rỉ dữ liệu.
-- **`tests/acceptance-scenarios.test.ts` (9/9 PASS, `TC01–TC09`):** kiểm chứng các ca chuẩn, ca qua đêm, đi trễ 4p/ra muộn 20p, chặn xin OT vượt giờ thực tế, tách công ngày lễ và xử lý quên chấm ra.
+- **`tests/data-service.test.ts` (6/6 PASS):** kiểm tra tầng dịch vụ, cấu trúc `ApprovalItemData` mới & chống rò rỉ dữ liệu.
+- **`tests/acceptance-scenarios.test.ts` (11/11 PASS, `TC01–TC11`):**
+  - `TC01–TC09`: các ca chuẩn, ca qua đêm, đi trễ 4p/ra muộn 20p, chặn xin OT vượt giờ thực tế, tách công ngày lễ và xử lý quên chấm ra.
+  - `TC10`: `Duyệt đơn` tách `Thiếu lượt chấm` và `Tăng ca`, chặn duyệt mù khi `Chưa có giải trình`, xác nhận công thực tế giữ nguyên giờ chấm gốc và ghi người duyệt/thời điểm/ghi chú.
+  - `TC11`: `Đổi ca` 2 chiều trong `Lịch làm` — đồng ý hoán đổi 2 ca, từ chối, hủy, chặn trùng ca qua đêm, chặn ca đã bắt đầu/đã chấm, tự hủy đơn cạnh tranh, ẩn đơn đổi ca khỏi `Duyệt đơn` và kiểm tra RLS.

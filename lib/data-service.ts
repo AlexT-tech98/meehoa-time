@@ -131,17 +131,92 @@ export interface ApprovalItemData {
   explanationId?: string;
   shiftId: string;
   employeeId: string;
+  employeeCode: string;
   employeeName: string;
+  category: 'missing_punch' | 'overtime';
   kind: 'exception' | 'overtime';
+  exceptionKind?: string;
   typeLabel: string;
+  sourceKind: 'auto_alert' | 'employee_explanation' | 'overtime_request';
+  sourceLabel: string;
   dateStr: string;
+  shiftStartsAt: string;
+  shiftEndsAt: string;
   shiftTime: string;
-  actualTimes?: string;
+  scheduledMinutes: number;
+  currentRegularMinutes: number;
+  currentOvertimeMinutes: number;
+  currentPendingMinutes: number;
+  actualCheckInAt: string | null;
+  actualCheckOutAt: string | null;
+  actualTimes: string;
+  whatIsMissingOrRequested: string;
+  hasExplanation: boolean;
+  explanationMessage: string | null;
+  proposedStart: string | null;
+  proposedEnd: string | null;
   evidence: string;
   reason: string;
   requestedPayable: string;
+  impactSummary: string;
   proposedMinutes?: number;
+  approvedMinutes?: number | null;
   status: 'pending' | 'approved' | 'rejected';
+  reviewedByName?: string | null;
+  reviewedAt?: string | null;
+  reviewNote?: string | null;
+}
+
+export interface ReviewApprovalOptions {
+  approvedMinutes?: number;
+  confirmedMinutes?: number;
+  payableStart?: string | null;
+  payableEnd?: string | null;
+  reviewNote?: string | null;
+}
+
+export interface SwappableShiftItem {
+  shift_id: string;
+  employee_id: string;
+  employee_code: string;
+  employee_name: string;
+  location_id: string | null;
+  starts_at: string;
+  ends_at: string;
+  note: string | null;
+  is_holiday: boolean;
+}
+
+export interface ShiftSwapEndpointSnapshot {
+  employee_id: string;
+  employee_code: string;
+  full_name: string;
+  shift_id: string;
+  starts_at: string;
+  ends_at: string;
+}
+
+export interface ShiftSwapScheduleSnapshot {
+  requester: ShiftSwapEndpointSnapshot;
+  target: ShiftSwapEndpointSnapshot;
+}
+
+export interface ShiftSwapRequestData {
+  id: string;
+  organization_id: string;
+  requester_employee_id: string;
+  target_employee_id: string;
+  requester_shift_id: string;
+  target_shift_id: string;
+  status: 'pending' | 'accepted' | 'rejected' | 'cancelled';
+  note: string | null;
+  response_note: string | null;
+  before_schedule: ShiftSwapScheduleSnapshot;
+  after_schedule: ShiftSwapScheduleSnapshot;
+  created_at: string;
+  responded_by: string | null;
+  responded_at: string | null;
+  executed_at: string | null;
 }
 
 export interface EmployeeExceptionItem {
@@ -1017,6 +1092,69 @@ export async function submitOvertimeRequest(input: {
   return data as DbOvertimeRequest;
 }
 
+const VN_TZ = 'Asia/Ho_Chi_Minh';
+
+function formatVnHm(iso: string): string {
+  return new Intl.DateTimeFormat('vi-VN', {
+    timeZone: VN_TZ,
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(new Date(iso));
+}
+
+function formatVnDate(iso: string): string {
+  return new Intl.DateTimeFormat('vi-VN', {
+    timeZone: VN_TZ,
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  }).format(new Date(iso));
+}
+
+function formatVnDateKey(iso: string): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: VN_TZ,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date(iso));
+  return parts;
+}
+
+function formatScheduledShiftWindow(startsAt?: string | null, endsAt?: string | null): string {
+  if (!startsAt || !endsAt) return 'Chưa rõ ca lịch';
+  const crossDay = formatVnDateKey(startsAt) !== formatVnDateKey(endsAt);
+  return `${formatVnHm(startsAt)}–${formatVnHm(endsAt)}${crossDay ? ' (+1 ngày)' : ''}`;
+}
+
+export function formatActualPunchSummary(
+  checkInAt: string | null,
+  checkOutAt: string | null,
+  shiftStartsAt?: string | null,
+): string {
+  if (checkInAt && checkOutAt) {
+    const baseKey = shiftStartsAt ? formatVnDateKey(shiftStartsAt) : formatVnDateKey(checkInAt);
+    const crossOut = formatVnDateKey(checkOutAt) !== baseKey;
+    return `Vào ${formatVnHm(checkInAt)} · Ra ${formatVnHm(checkOutAt)}${crossOut ? ' (+1 ngày)' : ''}`;
+  }
+  if (checkInAt) return `Vào ${formatVnHm(checkInAt)} · Chưa chấm ra`;
+  if (checkOutAt) return `Chưa chấm vào · Ra ${formatVnHm(checkOutAt)}`;
+  return 'Chưa có lượt chấm thực tế';
+}
+
+function computeScheduledNetMinutes(
+  startsAt?: string | null,
+  endsAt?: string | null,
+  breakMinutes = 0,
+): number {
+  if (!startsAt || !endsAt) return 0;
+  return Math.max(
+    0,
+    Math.floor((new Date(endsAt).getTime() - new Date(startsAt).getTime()) / 60000) - (breakMinutes || 0),
+  );
+}
+
 export async function fetchPendingApprovals(
   organizationId: string,
 ): Promise<ApprovalItemData[]> {
@@ -1026,98 +1164,279 @@ export async function fetchPendingApprovals(
 
   const items: ApprovalItemData[] = [];
 
-  const { data: ots } = await supabase
-    .from('overtime_requests')
-    .select('*, profiles(full_name), shifts(starts_at, ends_at)')
-    .eq('organization_id', organizationId)
-    .order('created_at', { ascending: false });
+  const [{ data: profiles }, { data: ots }, { data: excs }] = await Promise.all([
+    supabase
+      .from('profiles')
+      .select('id, employee_code, full_name')
+      .eq('organization_id', organizationId),
+    supabase
+      .from('overtime_requests')
+      .select('*, shifts(starts_at, ends_at, break_minutes, regular_minutes, overtime_minutes, pending_minutes)')
+      .eq('organization_id', organizationId)
+      .in('status', ['open', 'submitted', 'approved', 'rejected'])
+      .order('created_at', { ascending: false }),
+    supabase
+      .from('attendance_exceptions')
+      .select('*, shifts(starts_at, ends_at, break_minutes, regular_minutes, overtime_minutes, pending_minutes)')
+      .eq('organization_id', organizationId)
+      .neq('kind', 'unscheduled_overtime')
+      .in('status', ['open', 'submitted', 'approved', 'rejected'])
+      .order('detected_at', { ascending: false }),
+  ]);
 
-  if (ots) {
-    for (const ot of ots) {
-      const shift = ot.shifts as { starts_at?: string; ends_at?: string } | null;
-      const profile = ot.profiles as { full_name?: string } | null;
-      const sStart = shift?.starts_at ? new Date(shift.starts_at) : new Date();
-      const sEnd = shift?.ends_at ? new Date(shift.ends_at) : new Date();
-      items.push({
-        id: ot.id,
-        shiftId: ot.shift_id,
-        employeeId: ot.employee_id,
-        employeeName: profile?.full_name || 'Nhân viên',
-        kind: 'overtime',
-        typeLabel: 'Tăng ca (OT)',
-        dateStr: sStart.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' }),
-        shiftTime: `${sStart.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}–${sEnd.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}`,
-        evidence: `Đề xuất +${ot.requested_minutes || 0} phút`,
-        reason: ot.reason || 'Checkout sau giờ ca',
-        requestedPayable: `+${Math.round((ot.requested_minutes || 0) / 6) / 10}h`,
-        proposedMinutes: ot.requested_minutes || 0,
-        status:
-          ot.status === 'submitted' || ot.status === 'open'
-            ? 'pending'
-            : (ot.status as 'approved' | 'rejected'),
-      });
+  const profileMap = new Map<string, { code: string; name: string }>();
+  for (const p of (profiles || []) as Array<{ id: string; employee_code: string | null; full_name: string | null }>) {
+    profileMap.set(p.id, {
+      code: p.employee_code || 'NV',
+      name: p.full_name || 'Nhân viên',
+    });
+  }
+
+  const allShiftIds = Array.from(
+    new Set([
+      ...((ots || []).map((o) => o.shift_id as string)),
+      ...((excs || []).map((e) => e.shift_id as string)),
+    ].filter(Boolean)),
+  );
+
+  const punchMap = new Map<string, { checkInAt: string | null; checkOutAt: string | null }>();
+  if (allShiftIds.length > 0) {
+    const { data: events } = await supabase
+      .from('attendance_events')
+      .select('shift_id, event, occurred_at')
+      .in('shift_id', allShiftIds)
+      .order('occurred_at', { ascending: true });
+
+    for (const ev of (events || []) as Array<{ shift_id: string; event: 'check_in' | 'check_out'; occurred_at: string }>) {
+      const entry = punchMap.get(ev.shift_id) || { checkInAt: null, checkOutAt: null };
+      if (ev.event === 'check_in' && !entry.checkInAt) entry.checkInAt = ev.occurred_at;
+      if (ev.event === 'check_out') entry.checkOutAt = ev.occurred_at;
+      punchMap.set(ev.shift_id, entry);
     }
   }
 
-  const { data: excs } = await supabase
-    .from('attendance_exceptions')
-    .select('*, profiles(full_name), shifts(starts_at, ends_at)')
-    .eq('organization_id', organizationId)
-    .neq('kind', 'unscheduled_overtime')
-    .order('detected_at', { ascending: false });
-
-  const excIds = (excs || []).map((e) => e.id as string);
-  const explMap = new Map<string, { id: string; message: string }>();
+  const excIds = ((excs || []) as Array<{ id: string }>).map((e) => e.id);
+  const explMap = new Map<
+    string,
+    {
+      id: string;
+      message: string;
+      proposed_start: string | null;
+      proposed_end: string | null;
+      status: string;
+      reviewed_by: string | null;
+      reviewed_at: string | null;
+      review_note: string | null;
+    }
+  >();
   if (excIds.length > 0) {
     const { data: expls } = await supabase
       .from('explanations')
-      .select('id, exception_id, message, status')
+      .select('id, exception_id, message, proposed_start, proposed_end, status, reviewed_by, reviewed_at, review_note')
       .in('exception_id', excIds)
-      .in('status', ['open', 'submitted'])
       .order('submitted_at', { ascending: false });
     for (const expl of expls || []) {
       const k = expl.exception_id as string;
       if (!explMap.has(k)) {
-        explMap.set(k, { id: expl.id as string, message: expl.message as string });
+        explMap.set(k, {
+          id: expl.id as string,
+          message: expl.message as string,
+          proposed_start: (expl.proposed_start as string | null) ?? null,
+          proposed_end: (expl.proposed_end as string | null) ?? null,
+          status: expl.status as string,
+          reviewed_by: (expl.reviewed_by as string | null) ?? null,
+          reviewed_at: (expl.reviewed_at as string | null) ?? null,
+          review_note: (expl.review_note as string | null) ?? null,
+        });
       }
+    }
+  }
+
+  if (ots) {
+    for (const ot of ots) {
+      const shift = ot.shifts as {
+        starts_at?: string;
+        ends_at?: string;
+        break_minutes?: number;
+        regular_minutes?: number;
+        overtime_minutes?: number;
+        pending_minutes?: number;
+      } | null;
+      const prof = profileMap.get(ot.employee_id as string);
+      const reviewer = ot.reviewed_by ? profileMap.get(ot.reviewed_by as string) : null;
+      const punches = punchMap.get(ot.shift_id as string) || { checkInAt: null, checkOutAt: null };
+      const sStartIso = shift?.starts_at || (ot.created_at as string);
+      const sEndIso = shift?.ends_at || (ot.created_at as string);
+      const scheduledMinutes = computeScheduledNetMinutes(shift?.starts_at, shift?.ends_at, shift?.break_minutes || 0);
+      const reqMin = Number(ot.requested_minutes || 0);
+      const appMin = ot.approved_minutes != null ? Number(ot.approved_minutes) : null;
+      const status =
+        ot.status === 'submitted' || ot.status === 'open'
+          ? 'pending'
+          : (ot.status as 'approved' | 'rejected');
+
+      items.push({
+        id: ot.id as string,
+        shiftId: ot.shift_id as string,
+        employeeId: ot.employee_id as string,
+        employeeCode: prof?.code || 'NV',
+        employeeName: prof?.name || 'Nhân viên',
+        category: 'overtime',
+        kind: 'overtime',
+        typeLabel: `Xin duyệt +${reqMin} phút tăng ca`,
+        sourceKind: 'overtime_request',
+        sourceLabel: 'Yêu cầu tăng ca từ nhân viên',
+        dateStr: formatVnDate(sStartIso),
+        shiftStartsAt: sStartIso,
+        shiftEndsAt: sEndIso,
+        shiftTime: formatScheduledShiftWindow(shift?.starts_at, shift?.ends_at),
+        scheduledMinutes,
+        currentRegularMinutes: Number(shift?.regular_minutes || 0),
+        currentOvertimeMinutes: Number(shift?.overtime_minutes || 0),
+        currentPendingMinutes: Number(shift?.pending_minutes || 0),
+        actualCheckInAt: punches.checkInAt,
+        actualCheckOutAt: punches.checkOutAt,
+        actualTimes: formatActualPunchSummary(punches.checkInAt, punches.checkOutAt, shift?.starts_at),
+        whatIsMissingOrRequested: `Xin duyệt +${reqMin} phút tăng ca sau giờ ca`,
+        hasExplanation: true,
+        explanationMessage: (ot.reason as string | null) || null,
+        proposedStart: null,
+        proposedEnd: null,
+        evidence: `Ngoài ca thực tế đề xuất +${reqMin} phút`,
+        reason: (ot.reason as string | null) || 'Nhân viên không ghi lý do thêm',
+        requestedPayable: `+${reqMin} phút tăng ca`,
+        impactSummary:
+          status === 'pending'
+            ? `Nếu duyệt đủ: +${reqMin} phút OT (hiện 0 phút OT được tính lương)`
+            : status === 'approved'
+              ? `Đã cộng +${appMin ?? 0} phút OT vào giờ công duyệt`
+              : 'Đã từ chối: +0 phút OT',
+        proposedMinutes: reqMin,
+        approvedMinutes: appMin,
+        status,
+        reviewedByName: reviewer ? `${reviewer.name} (${reviewer.code})` : null,
+        reviewedAt: (ot.reviewed_at as string | null) ?? null,
+        reviewNote: (ot.review_note as string | null) ?? null,
+      });
     }
   }
 
   if (excs) {
     for (const exc of excs) {
-      const shift = exc.shifts as { starts_at?: string; ends_at?: string } | null;
-      const profile = exc.profiles as { full_name?: string } | null;
+      const shift = exc.shifts as {
+        starts_at?: string;
+        ends_at?: string;
+        break_minutes?: number;
+        regular_minutes?: number;
+        overtime_minutes?: number;
+        pending_minutes?: number;
+      } | null;
+      const prof = profileMap.get(exc.employee_id as string);
       const expl = explMap.get(exc.id as string);
-      const sStart = shift?.starts_at ? new Date(shift.starts_at) : new Date();
-      const sEnd = shift?.ends_at ? new Date(shift.ends_at) : new Date();
+      const reviewerId = (exc.reviewed_by as string | null) ?? expl?.reviewed_by ?? null;
+      const reviewer = reviewerId ? profileMap.get(reviewerId) : null;
+      const punches = punchMap.get(exc.shift_id as string) || { checkInAt: null, checkOutAt: null };
+      const sStartIso = shift?.starts_at || (exc.detected_at as string);
+      const sEndIso = shift?.ends_at || (exc.detected_at as string);
+      const scheduledMinutes = computeScheduledNetMinutes(shift?.starts_at, shift?.ends_at, shift?.break_minutes || 0);
+      const currentRegular = Number(shift?.regular_minutes || 0);
+      const hasExplanation = Boolean(expl);
+
       const typeLabel =
         exc.kind === 'late'
-          ? 'Đi trễ'
+          ? 'Đi trễ so với ca'
           : exc.kind === 'early_leave'
-            ? 'Về sớm'
+            ? 'Về sớm so với ca'
             : exc.kind === 'outside_geofence'
-              ? 'Ngoài vùng shop'
+              ? 'Chấm ngoài vùng shop'
               : exc.kind === 'low_gps_accuracy'
                 ? 'GPS chưa đủ chính xác'
-                : 'Chưa đủ lượt chấm';
+                : exc.kind === 'missing_check_in'
+                  ? 'Thiếu lượt chấm vào'
+                  : 'Thiếu lượt chấm ra';
+
+      const whatIsMissingOrRequested =
+        exc.kind === 'missing_check_in'
+          ? 'Thiếu lượt chấm vào (check-in)'
+          : exc.kind === 'missing_check_out'
+            ? 'Thiếu lượt chấm ra (check-out)'
+            : exc.kind === 'late'
+              ? `Vào trễ ${exc.minutes || 0} phút so với giờ bắt đầu ca`
+              : exc.kind === 'early_leave'
+                ? `Ra sớm ${exc.minutes || 0} phút so với giờ kết thúc ca`
+                : typeLabel;
+
+      const proposedStart = expl?.proposed_start ?? null;
+      const proposedEnd = expl?.proposed_end ?? null;
+      const proposedMinsFromExpl =
+        expl && proposedStart && proposedEnd
+          ? Math.max(
+              0,
+              Math.floor(
+                (Math.min(new Date(proposedEnd).getTime(), new Date(sEndIso).getTime()) -
+                  Math.max(new Date(proposedStart).getTime(), new Date(sStartIso).getTime())) /
+                  60000,
+              ) - (shift?.break_minutes || 0),
+            )
+          : hasExplanation
+            ? scheduledMinutes
+            : undefined;
+
+      const status =
+        exc.status === 'open' || exc.status === 'submitted'
+          ? 'pending'
+          : (exc.status as 'approved' | 'rejected');
+
+      const impactSummary =
+        status === 'pending'
+          ? hasExplanation
+            ? `Giải trình đề xuất ${proposedMinsFromExpl ?? scheduledMinutes} phút công thường (thay đổi +${Math.max(0, (proposedMinsFromExpl ?? scheduledMinutes) - currentRegular)} phút so với hiện tại ${currentRegular}p)`
+            : `Chưa có giải trình — hiện giữ ${currentRegular}/${scheduledMinutes}p công thường (không tự cộng đủ ca)`
+          : status === 'approved'
+            ? `Đã xác nhận ${currentRegular}/${scheduledMinutes} phút công thường (giờ chấm gốc giữ nguyên)`
+            : `Đã từ chối — giữ nguyên ${currentRegular} phút công thực tế`;
+
       items.push({
-        id: exc.id,
+        id: exc.id as string,
         explanationId: expl?.id,
-        shiftId: exc.shift_id,
-        employeeId: exc.employee_id,
-        employeeName: profile?.full_name || 'Nhân viên',
+        shiftId: exc.shift_id as string,
+        employeeId: exc.employee_id as string,
+        employeeCode: prof?.code || 'NV',
+        employeeName: prof?.name || 'Nhân viên',
+        category: 'missing_punch',
         kind: 'exception',
+        exceptionKind: exc.kind as string,
         typeLabel,
-        dateStr: sStart.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' }),
-        shiftTime: `${sStart.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}–${sEnd.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}`,
-        evidence: exc.minutes ? `${exc.minutes} phút` : 'Hệ thống phát hiện',
-        reason: expl ? expl.message : 'Hệ thống tự động phát hiện',
-        requestedPayable: expl ? 'Khôi phục công theo giải trình' : 'Cần xem xét',
-        proposedMinutes: exc.minutes || 0,
-        status:
-          exc.status === 'open' || exc.status === 'submitted'
-            ? 'pending'
-            : (exc.status as 'approved' | 'rejected'),
+        sourceKind: hasExplanation ? 'employee_explanation' : 'auto_alert',
+        sourceLabel: hasExplanation ? 'Giải trình từ nhân viên' : 'Cảnh báo tự động từ hệ thống',
+        dateStr: formatVnDate(sStartIso),
+        shiftStartsAt: sStartIso,
+        shiftEndsAt: sEndIso,
+        shiftTime: formatScheduledShiftWindow(shift?.starts_at, shift?.ends_at),
+        scheduledMinutes,
+        currentRegularMinutes: currentRegular,
+        currentOvertimeMinutes: Number(shift?.overtime_minutes || 0),
+        currentPendingMinutes: Number(shift?.pending_minutes || 0),
+        actualCheckInAt: punches.checkInAt,
+        actualCheckOutAt: punches.checkOutAt,
+        actualTimes: formatActualPunchSummary(punches.checkInAt, punches.checkOutAt, shift?.starts_at),
+        whatIsMissingOrRequested,
+        hasExplanation,
+        explanationMessage: expl?.message ?? null,
+        proposedStart,
+        proposedEnd,
+        evidence: punches.checkInAt || punches.checkOutAt ? formatActualPunchSummary(punches.checkInAt, punches.checkOutAt, shift?.starts_at) : 'Không có lượt chấm gốc',
+        reason: expl ? expl.message : 'Chưa có giải trình',
+        requestedPayable: hasExplanation
+          ? `Xác nhận ${proposedMinsFromExpl ?? scheduledMinutes} phút công thường`
+          : 'Chờ quản lý xem & xác nhận thủ công',
+        impactSummary,
+        proposedMinutes: proposedMinsFromExpl,
+        approvedMinutes: status === 'approved' ? currentRegular : status === 'rejected' ? 0 : null,
+        status,
+        reviewedByName: reviewer ? `${reviewer.name} (${reviewer.code})` : null,
+        reviewedAt: ((exc.resolved_at as string | null) ?? expl?.reviewed_at ?? null),
+        reviewNote: ((exc.review_note as string | null) ?? expl?.review_note ?? null),
       });
     }
   }
@@ -1130,48 +1449,154 @@ export async function reviewApproval(
   approved: boolean,
   actorId: string,
   organizationId: string,
+  options?: ReviewApprovalOptions,
 ): Promise<void> {
   const mock = await getMockAdapter();
   if (mock) {
-    mock.reviewApproval(item, approved);
+    mock.reviewApproval(item, approved, options);
     return;
   }
   if (!hasSupabase || !supabase) return;
 
   if (item.kind === 'overtime') {
+    const approvedMinutes = approved
+      ? options?.approvedMinutes ?? item.proposedMinutes ?? 0
+      : 0;
     const { error } = await supabase.rpc('review_overtime', {
       p_ot_id: item.id,
       p_decision: approved ? 'approved' : 'rejected',
-      p_approved_minutes: approved ? item.proposedMinutes || 0 : 0,
-      p_note: approved ? 'Duyệt từ MEEHOA TIME' : 'Từ chối từ MEEHOA TIME',
+      p_approved_minutes: approvedMinutes,
+      p_note:
+        options?.reviewNote ??
+        (approved ? `Duyệt ${approvedMinutes} phút tăng ca` : 'Từ chối yêu cầu tăng ca'),
+    });
+    if (error) throw error;
+  } else if (options?.confirmedMinutes !== undefined || (options?.payableStart && options?.payableEnd)) {
+    const { error } = await supabase.rpc('confirm_exception_payable', {
+      p_exception_id: item.id,
+      p_decision: approved ? 'approved' : 'rejected',
+      p_confirmed_minutes: approved ? (options.confirmedMinutes ?? null) : null,
+      p_payable_start: approved ? (options.payableStart ?? null) : null,
+      p_payable_end: approved ? (options.payableEnd ?? null) : null,
+      p_review_note:
+        options?.reviewNote ??
+        (approved ? 'Quản lý đã xem và xác nhận giờ công' : 'Từ chối xác nhận giờ công'),
     });
     if (error) throw error;
   } else if (item.explanationId) {
     const { error } = await supabase.rpc('review_explanation', {
       p_explanation_id: item.explanationId,
       p_decision: approved ? 'approved' : 'rejected',
+      p_payable_start: options?.payableStart ?? item.proposedStart ?? null,
+      p_payable_end: options?.payableEnd ?? item.proposedEnd ?? null,
+      p_review_note:
+        options?.reviewNote ??
+        (approved ? 'Quản lý đã xem giải trình và xác nhận giờ công' : 'Từ chối giải trình'),
+    });
+    if (error) throw error;
+  } else if (!approved) {
+    const { error } = await supabase.rpc('confirm_exception_payable', {
+      p_exception_id: item.id,
+      p_decision: 'rejected',
+      p_confirmed_minutes: null,
       p_payable_start: null,
       p_payable_end: null,
-      p_review_note: approved
-        ? 'Duyệt giải trình từ MEEHOA TIME'
-        : 'Từ chối giải trình từ MEEHOA TIME',
+      p_review_note: options?.reviewNote ?? 'Từ chối cảnh báo thiếu lượt chấm',
     });
     if (error) throw error;
   } else {
-    const { error } = await supabase.rpc('review_attendance_exception', {
-      p_exception_id: item.id,
-      p_decision: approved ? 'approved' : 'rejected',
-      p_review_note: approved
-        ? 'Duyệt và khôi phục Payable từ MEEHOA TIME'
-        : 'Từ chối từ MEEHOA TIME',
-    });
-    if (error) throw error;
+    throw new Error('EXPLICIT_PAYABLE_CONFIRMATION_REQUIRED');
   }
 
   await logAudit(organizationId, actorId, approved ? 'approve' : 'reject', item.kind, item.id, {
     itemKind: item.kind,
     employeeId: item.employeeId,
   });
+}
+
+// Shift Swaps (two-way mutual swaps in Lịch làm, no manager approval required)
+export async function fetchSwappableShifts(
+  fromIso?: string,
+  toIso?: string,
+): Promise<SwappableShiftItem[]> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.fetchSwappableShifts(fromIso, toIso);
+  if (!hasSupabase || !supabase) return [];
+
+  const { data, error } = await supabase.rpc('list_swappable_shifts', {
+    p_from: fromIso ?? null,
+    p_to: toIso ?? null,
+  });
+  if (error || !data) return [];
+  return data as SwappableShiftItem[];
+}
+
+export async function fetchMyShiftSwaps(
+  organizationId: string,
+): Promise<ShiftSwapRequestData[]> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.fetchMyShiftSwaps();
+  if (!hasSupabase || !supabase) return [];
+
+  const { data, error } = await supabase
+    .from('shift_swap_requests')
+    .select('*')
+    .eq('organization_id', organizationId)
+    .order('created_at', { ascending: false });
+  if (error || !data) return [];
+  return data as ShiftSwapRequestData[];
+}
+
+export async function requestShiftSwap(input: {
+  requesterShiftId: string;
+  targetShiftId: string;
+  note?: string;
+}): Promise<ShiftSwapRequestData> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.requestShiftSwap(input);
+  if (!hasSupabase || !supabase) throw new Error('Supabase client unavailable');
+
+  const { data, error } = await supabase.rpc('request_shift_swap', {
+    p_requester_shift_id: input.requesterShiftId,
+    p_target_shift_id: input.targetShiftId,
+    p_note: input.note?.trim() || null,
+  });
+  if (error) throw error;
+  return data as ShiftSwapRequestData;
+}
+
+export async function respondShiftSwap(input: {
+  swapId: string;
+  decision: 'accepted' | 'rejected';
+  note?: string;
+}): Promise<ShiftSwapRequestData> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.respondShiftSwap(input);
+  if (!hasSupabase || !supabase) throw new Error('Supabase client unavailable');
+
+  const { data, error } = await supabase.rpc('respond_shift_swap', {
+    p_swap_id: input.swapId,
+    p_decision: input.decision,
+    p_note: input.note?.trim() || null,
+  });
+  if (error) throw error;
+  return data as ShiftSwapRequestData;
+}
+
+export async function cancelShiftSwap(input: {
+  swapId: string;
+  note?: string;
+}): Promise<ShiftSwapRequestData> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.cancelShiftSwap(input);
+  if (!hasSupabase || !supabase) throw new Error('Supabase client unavailable');
+
+  const { data, error } = await supabase.rpc('cancel_shift_swap', {
+    p_swap_id: input.swapId,
+    p_note: input.note?.trim() || null,
+  });
+  if (error) throw error;
+  return data as ShiftSwapRequestData;
 }
 
 // Payroll
