@@ -1,0 +1,14 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "meehoa-time-pilot",
+  "main": "src/index.mjs",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "meehoa-time-pilot-db",
+      "database_id": "12a6a2f5-71fe-403a-9a8b-d63f74d77363"
+    }
+  ]
+}
