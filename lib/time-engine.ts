@@ -509,3 +509,124 @@ export type PayrollPeriodSnapshot = {
   totalGross: number;
   status: 'locked' | 'paid';
 };
+
+export interface AttendanceShiftLike {
+  id: string;
+  starts_at: string;
+  ends_at: string;
+  status: string;
+}
+
+export interface AttendanceEventLike {
+  event: 'check_in' | 'check_out';
+  occurred_at: string;
+}
+
+export interface AttendanceDashboardResult<
+  TShift extends AttendanceShiftLike,
+  TEvent extends AttendanceEventLike,
+> {
+  todayVn: string;
+  activeShift: (TShift & { events: TEvent[] }) | null;
+  completedTodayShifts: Array<TShift & { events: TEvent[] }>;
+  nextShift: (TShift & { events: TEvent[]; punchOpensAt: string }) | null;
+}
+
+export function vnDateKey(isoOrMs: string | number, timeZone = 'Asia/Ho_Chi_Minh'): string {
+  const d = typeof isoOrMs === 'number' ? new Date(isoOrMs) : new Date(isoOrMs);
+  return d.toLocaleDateString('en-CA', { timeZone });
+}
+
+export function isShiftPunchableNow(
+  shift: Pick<AttendanceShiftLike, 'status' | 'starts_at' | 'ends_at'> | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (!shift) return false;
+  const startMs = Date.parse(shift.starts_at);
+  const endMs = Date.parse(shift.ends_at);
+  if (Number.isNaN(startMs) || Number.isNaN(endMs)) return false;
+  if (shift.status === 'in_progress') {
+    return nowMs <= endMs + 6 * 3600 * 1000;
+  }
+  if (shift.status === 'scheduled') {
+    return nowMs >= startMs - 2 * 3600 * 1000 && nowMs <= endMs + 6 * 3600 * 1000;
+  }
+  return false;
+}
+
+export function isCompletedShiftRelevantToday<
+  TShift extends AttendanceShiftLike,
+  TEvent extends AttendanceEventLike,
+>(
+  shift: TShift,
+  events: TEvent[],
+  todayVnKey: string,
+  timeZone = 'Asia/Ho_Chi_Minh',
+): boolean {
+  if (shift.status !== 'completed' && shift.status !== 'approved') return false;
+  if (vnDateKey(shift.starts_at, timeZone) === todayVnKey) return true;
+  const endMs = Date.parse(shift.ends_at);
+  if (!Number.isNaN(endMs) && vnDateKey(endMs - 1, timeZone) === todayVnKey) return true;
+  return (events || []).some(
+    (ev) => ev.event === 'check_out' && vnDateKey(ev.occurred_at, timeZone) === todayVnKey,
+  );
+}
+
+/**
+ * Selects today's active punchable shift, completed shift(s) from today,
+ * and next upcoming non-punchable shift without promoting tomorrow's shift over completed today.
+ */
+export function selectAttendanceDashboard<
+  TShift extends AttendanceShiftLike,
+  TEvent extends AttendanceEventLike,
+>(
+  shifts: TShift[],
+  eventsByShift: Map<string, TEvent[]>,
+  nowMs = Date.now(),
+  timeZone = 'Asia/Ho_Chi_Minh',
+): AttendanceDashboardResult<TShift, TEvent> {
+  const ordered = [...(shifts || [])]
+    .filter((s) => s.status !== 'cancelled')
+    .sort((a, b) => Date.parse(a.starts_at) - Date.parse(b.starts_at));
+
+  const todayVn = vnDateKey(nowMs, timeZone);
+  const attach = (s: TShift): TShift & { events: TEvent[] } => ({
+    ...s,
+    events: eventsByShift.get(s.id) || [],
+  });
+
+  const inProgressPunchable = ordered.find(
+    (s) => s.status === 'in_progress' && isShiftPunchableNow(s, nowMs),
+  );
+  const scheduledPunchable = ordered.find(
+    (s) => s.status === 'scheduled' && isShiftPunchableNow(s, nowMs),
+  );
+  const activeRaw = inProgressPunchable || scheduledPunchable || null;
+  const activeShift = activeRaw ? attach(activeRaw) : null;
+
+  const completedTodayShifts = ordered
+    .filter((s) =>
+      isCompletedShiftRelevantToday(s, eventsByShift.get(s.id) || [], todayVn, timeZone),
+    )
+    .map(attach);
+
+  const nextScheduled = ordered.find(
+    (s) =>
+      s.status === 'scheduled' &&
+      s.id !== activeShift?.id &&
+      Date.parse(s.ends_at) >= nowMs,
+  );
+  const nextShift = nextScheduled
+    ? {
+        ...attach(nextScheduled),
+        punchOpensAt: new Date(Date.parse(nextScheduled.starts_at) - 2 * 3600 * 1000).toISOString(),
+      }
+    : null;
+
+  return {
+    todayVn,
+    activeShift,
+    completedTodayShifts,
+    nextShift,
+  };
+}

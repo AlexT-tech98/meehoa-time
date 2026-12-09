@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   cancelShiftSwap,
+  fetchAttendanceDashboard,
   fetchAttendanceForShift,
   fetchAttendanceShift,
   fetchDayMultiplierHistories,
@@ -1547,5 +1548,160 @@ describe('MEEHOA TIME Recovery - Mock Acceptance Suite (TC01-TC08)', () => {
     const lockedLines = await fetchPayrollLines(period!.id);
     expect(lockedLines.find((l) => l.employee_id === MOCK_EMP1_ID)?.gross_amount).toBe(550000);
     expect(lockedLines.find((l) => l.employee_id === MOCK_EMP2_ID)?.gross_amount).toBe(180000);
+  });
+
+  it('TC13: Attendance dashboard keeps completed shift + timestamps after reload, separates nextShift, supports 2nd same-day shift & overnight', async () => {
+    await signIn('QL01', '123456');
+    const orgId = getMockState().organizationId;
+    await saveWeeklyShifts(
+      orgId,
+      MOCK_OWNER_ID,
+      [
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-09T09:00:00+07:00',
+          ends_at: '2026-12-09T12:54:00+07:00',
+          note: 'Ca sáng chính',
+        },
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-09T15:00:00+07:00',
+          ends_at: '2026-12-09T18:00:00+07:00',
+          note: 'Ca chiều cùng ngày',
+        },
+        {
+          employee_id: MOCK_EMP1_ID,
+          location_id: null,
+          starts_at: '2026-12-10T09:00:00+07:00',
+          ends_at: '2026-12-10T17:00:00+07:00',
+          note: 'Ca ngày mai',
+        },
+        {
+          employee_id: MOCK_EMP2_ID,
+          location_id: null,
+          starts_at: '2026-12-09T22:00:00+07:00',
+          ends_at: '2026-12-10T02:00:00+07:00',
+          note: 'Ca qua đêm',
+        },
+      ],
+      '2026-12-07T00:00:00+07:00',
+      '2026-12-13T23:59:59+07:00',
+      [MOCK_EMP1_ID, MOCK_EMP2_ID],
+    );
+    await signOut();
+
+    // Morning shift check-in and check-out at 12:54
+    await signIn('NV01', '123456');
+    setMockNow('2026-12-09T09:02:00+07:00');
+    let dash = await fetchAttendanceDashboard(MOCK_EMP1_ID);
+    expect(dash.activeShift?.note).toBe('Ca sáng chính');
+    const morningId = dash.activeShift!.id;
+
+    await recordAttendance({
+      organizationId: orgId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: morningId,
+      event: 'check_in',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    setMockNow('2026-12-09T12:54:13+07:00');
+    await recordAttendance({
+      organizationId: orgId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: morningId,
+      event: 'check_out',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+
+    // At 12:55 (>2h before 15:00), completed morning stays visible and 15:00 shift stays read-only nextShift
+    setMockNow('2026-12-09T12:55:00+07:00');
+    dash = await fetchAttendanceDashboard(MOCK_EMP1_ID);
+    expect(dash.activeShift).toBeNull();
+    expect(dash.completedTodayShifts).toHaveLength(1);
+    expect(dash.completedTodayShifts[0].id).toBe(morningId);
+    expect(dash.completedTodayShifts[0].events.map((e) => e.event)).toEqual(['check_in', 'check_out']);
+    expect(dash.nextShift?.note).toBe('Ca chiều cùng ngày');
+
+    // Simulate page reload (fresh sign-out + sign-in) -> completed card still holds raw timestamps
+    await signOut();
+    await signIn('NV01', '123456');
+    const reloadedAt1256 = await fetchAttendanceDashboard(MOCK_EMP1_ID);
+    expect(reloadedAt1256.completedTodayShifts[0].events[1].occurred_at).toBe(
+      new Date('2026-12-09T12:54:13+07:00').toISOString(),
+    );
+    expect(reloadedAt1256.nextShift?.note).toBe('Ca chiều cùng ngày');
+
+    // At 14:30 (<2h before 15:00), 2nd same-day shift opens for punch while morning remains in completedTodayShifts
+    setMockNow('2026-12-09T14:30:00+07:00');
+    const afternoonDash = await fetchAttendanceDashboard(MOCK_EMP1_ID);
+    expect(afternoonDash.activeShift?.note).toBe('Ca chiều cùng ngày');
+    expect(afternoonDash.completedTodayShifts.map((s) => s.id)).toEqual([morningId]);
+    expect(afternoonDash.nextShift?.note).toBe('Ca ngày mai');
+
+    // Punch afternoon shift in/out, reload -> both today shifts completed, tomorrow stays read-only nextShift
+    const afternoonId = afternoonDash.activeShift!.id;
+    await recordAttendance({
+      organizationId: orgId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: afternoonId,
+      event: 'check_in',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    setMockNow('2026-12-09T18:01:00+07:00');
+    await recordAttendance({
+      organizationId: orgId,
+      employeeId: MOCK_EMP1_ID,
+      shiftId: afternoonId,
+      event: 'check_out',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    await signOut();
+    await signIn('NV01', '123456');
+    const reloadedEvening = await fetchAttendanceDashboard(MOCK_EMP1_ID);
+    expect(reloadedEvening.activeShift).toBeNull();
+    expect(reloadedEvening.completedTodayShifts.map((s) => s.id)).toEqual([morningId, afternoonId]);
+    expect(reloadedEvening.nextShift?.note).toBe('Ca ngày mai');
+    await signOut();
+
+    // Overnight shift completion on NV02 remains visible on checkout date after reload
+    await signIn('NV02', '123456');
+    setMockNow('2026-12-09T22:00:00+07:00');
+    const nv2StartDash = await fetchAttendanceDashboard(MOCK_EMP2_ID);
+    const overnightId = nv2StartDash.activeShift!.id;
+    await recordAttendance({
+      organizationId: orgId,
+      employeeId: MOCK_EMP2_ID,
+      shiftId: overnightId,
+      event: 'check_in',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    setMockNow('2026-12-10T02:01:00+07:00');
+    await recordAttendance({
+      organizationId: orgId,
+      employeeId: MOCK_EMP2_ID,
+      shiftId: overnightId,
+      event: 'check_out',
+      lat: SHOP_LAT,
+      lng: SHOP_LNG,
+      accuracy: 10,
+    });
+    await signOut();
+    await signIn('NV02', '123456');
+    const nv2ReloadedDash = await fetchAttendanceDashboard(MOCK_EMP2_ID);
+    expect(nv2ReloadedDash.activeShift).toBeNull();
+    expect(nv2ReloadedDash.completedTodayShifts.map((s) => s.id)).toEqual([overnightId]);
+    expect(nv2ReloadedDash.nextShift).toBeNull();
   });
 });

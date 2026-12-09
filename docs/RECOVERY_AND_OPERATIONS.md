@@ -1,40 +1,33 @@
-# MEEHOA TIME — Hướng dẫn Khôi phục, Thử nghiệm iPhone & Bàn giao Triển khai
+# MEEHOA TIME — Hướng dẫn Khôi phục, Vận hành Bản Chính & Bàn giao Triển khai
 
-> **Kết luận trạng thái hiện tại:** **CHƯA SẴN SÀNG DEPLOY**  
-> 1. **Kho Supabase sạch (`MEEHOA TIME` / `kuawjxyzmbdnrrzbadob`):** **ĐÃ DỰNG, KHỚP LỊCH SỬ `10/10` & ĐẠT E2E BẰNG TÀI KHOẢN GIẢ** (`202609160001` → `202612090003`, `19/19` bảng bật RLS, 2 Edge Functions `ACTIVE` với `admin-staff` v2 siết mật khẩu, kịch bản `T1–T6`, đối chiếu lương VND, khóa kỳ, `Duyệt đơn`, `Đổi ca` 2 chiều, phân quyền 4 vai trò, **Nhân lương theo ngày** & **Làm thêm ngoài ca `1×` thử nghiệm**).  
-> 2. **iPhone Safari tại tiệm:** **Đã đạt phần ngoài vùng** (anh đã thử thực tế ngoài vùng `120m` và hệ thống báo **`Ngoài phạm vi`**); **CHƯA ĐẠT phần trong vùng `120m`** (chưa thử check-in → check-out → tải lại trên bản nối kho thật tại tiệm).  
-> 3. **Công thức thử nghiệm (`202612090003` — CHƯA dùng trả lương thực tế):** Đã thay phương án hệ số cố định `1.5×` trước đây bằng **Nhân lương theo ngày** (Chủ tiệm tự cấu hình cho công trong ca, ca qua nửa đêm tách theo giờ VN `UTC+7`) và **Làm thêm ngoài ca tách riêng `1×` thử nghiệm** (`đúng số phút xác nhận × đơn giá giờ quy đổi`, không làm tròn xuống, không nhân hệ số ngày/OT). Xem chi tiết tại [GO_LIVE_AND_SECURITY_RUNBOOK.md](./GO_LIVE_AND_SECURITY_RUNBOOK.md).  
+> **Kết luận trạng thái hiện tại:** **CHƯA SẴN SÀNG DEPLOY WEB CHÍNH** *(còn cổng duyệt chủ tiệm: tắt `disable_signup: false` trên Supabase Auth, chốt chính sách OT chính thức và duyệt dọn dữ liệu giả / làm mới HTTPS cho `chamcong.meehoasg.com`)*  
+> 1. **Kho Supabase sạch (`MEEHOA TIME` / `kuawjxyzmbdnrrzbadob`):** **KHỚP LỊCH SỬ `11/11` & ĐẠT E2E BẢN CHÍNH** (`202609160001` → `20261209062632_login_rate_limit`, **`20/20` bảng bật RLS**, `employee-login` v2 chặn quản lý ở cổng nhân viên & rate-limit `429`, `admin-staff` v2 `ACTIVE`, đạt trọn luồng trên `Org 3` cô lập, giữ nguyên `Org 1` đã khóa kỳ và `Org 2`/`NVTEST`).  
+> 2. **Hai cổng Worker thử của hệ thống chính + bảo toàn bản Pilot:**  
+>    - `https://meehoa-time-staging.meehoasg.workers.dev/` (cổng quản lý/đầy đủ, giữ Cloudflare Access OTP `HTTP/2 302`).  
+>    - `https://meehoa-time-employee.meehoasg.workers.dev/` (cổng nhân viên `VITE_PORTAL_MODE=employee`, không Cloudflare Access OTP `HTTP/2 200`, `X-Robots-Tag: noindex, nofollow`, chỉ cho `employee` đăng nhập).  
+>    - `https://meehoa-time-pilot.meehoasg.workers.dev/` (Worker pilot D1 riêng `meehoa-time-pilot-db`, còn nguyên 2 bản ghi GPS tại tiệm của `NVPILOT01` lúc `12:54` ngày `09/12`).  
+> 3. **Công thức thử nghiệm (`202612090003` — CHƯA dùng trả lương thực tế):** giữ **Nhân lương theo ngày** (Chủ tiệm tự cấu hình cho công trong ca, ca qua nửa đêm tách theo giờ VN `UTC+7`) và **Làm thêm ngoài ca tách riêng `1×` thử nghiệm** (`đúng số phút xác nhận × đơn giá giờ quy đổi`). Xem chi tiết tại [GO_LIVE_AND_SECURITY_RUNBOOK.md](./GO_LIVE_AND_SECURITY_RUNBOOK.md).  
 > 4. **Phạm vi bảo toàn:** **Chưa thay đổi** DNS `meehoasg.com`, cài đặt GitHub Pages `chamcong.meehoasg.com`, nhánh `main` (`62cd2d5`), hay nhóm `meehoasgg` / kho OPS (`zxnfhshnavbmvdthrmrd`).
 
 ---
 
-## 1. Phân tách bản thử nối kho sạch vs. bản giả trình duyệt
+## 1. Phân tách môi trường thử nối kho chính vs. pilot D1 vs. mock cũ
 
 | Môi trường / URL | Kết nối dữ liệu | Giới hạn truy cập | Mục đích & trạng thái |
 |---|---|---|---|
-| **Bản thử riêng nối kho sạch (dùng để test tại tiệm):** `https://meehoa-time-staging.meehoasg.workers.dev/` | Nối **trực tiếp** `meehoa-time-clean` (`kuawjxyzmbdnrrzbadob`, **không mock**) | Khóa **Cloudflare Access** (`MEEHOA Owner Only`, OTP qua `workjocelyn7@gmail.com`; truy cập chưa xác thực trả `HTTP/2 302`) | **Dùng bản này để anh thử trong vùng `120m` trên iPhone.** Đã xếp sẵn 4 ca giả cho `NVTEST` (`08/12–11/12`). |
-| **Bản xem thử HTTPS mock cũ:** `https://meehoa-time-preview.pages.dev/` | Chế độ mock (`VITE_MOCK_ACCEPTANCE=1`, chỉ lưu trong trình duyệt) | Cloudflare Pages (chỉ dữ liệu giả) | Chỉ dùng test giao diện offline/mock trước đây; **không dùng cho đợt kiểm thử nối kho lần này.** |
-| **Kho test nội bộ trên `kuawjxyzmbdnrrzbadob`** | Tổ chức E2E (`QL01`/`NV01`/`NV02`) đã khóa kỳ `2026-12-01..2026-12-31` | RLS chặt theo tổ chức | Giữ nguyên làm bằng chứng đối chiếu `T1–T6`. |
-| **Tổ chức thử iPhone trên `kuawjxyzmbdnrrzbadob`** | **`MEEHOA TIME - Thử nghiệm iPhone`** (`QLTEST`, `NVTEST` với 4 ca `08/12–11/12`, cùng nhóm tài khoản thử `QLADMIN`, `NVLINH`, `NVMAI`, `NVAN` cho luồng Duyệt đơn/Đổi ca/Phân quyền; kỳ `2026-12` đang mở) | RLS tách biệt hoàn toàn với `QL01` & OPS | Phục vụ test Safari iPhone tại tiệm và E2E duyệt/đổi ca/phân quyền ghi nhận vào Postgres thật. |
+| **Cổng nhân viên thử (hệ thống chính):** `https://meehoa-time-employee.meehoasg.workers.dev/` | Nối **trực tiếp** `kuawjxyzmbdnrrzbadob` (`VITE_PORTAL_MODE=employee`) | Không qua Cloudflare OTP (`HTTP/2 200`, `noindex`); `employee-login` v2 chặn `owner`/`admin` (`403`) + rate-limit (`429`); chưa đăng nhập chỉ hiện form đăng nhập. | Đã nghiệm thu trọn luồng trình duyệt `390×844` + DB thật trên `Org 3` (`NVUAT01`); giữ thêm tài khoản `NVMAIN01` sạch nếu chủ tiệm muốn tự mở Safari thử 1 lượt (không lặp lại bài pilot). |
+| **Cổng quản lý thử (hệ thống chính):** `https://meehoa-time-staging.meehoasg.workers.dev/` | Nối **trực tiếp** `kuawjxyzmbdnrrzbadob` (đủ quyền quản trị) | Khóa **Cloudflare Access** (`HTTP/2 302`). | Phục vụ chủ/quản lý duyệt công, xếp lịch, cài hệ số ngày & đối soát lương. |
+| **Bản thử Pilot tại tiệm cũ:** `https://meehoa-time-pilot.meehoasg.workers.dev/` | **Cloudflare D1 riêng** (`meehoa-time-pilot-db`) | Chỉ dành cho mã pilot D1 | Giữ nguyên bằng chứng GPS thực địa `NVPILOT01` ngày `09/12` (`12:54:07` / `12:54:13`). Không trộn sang kho chính. |
+| **Tổ chức thử nghiệm trên `kuawjxyzmbdnrrzbadob`** | `Org 1` (`QL01` khóa kỳ `2026-12`), `Org 2` (`QLTEST`/`NVTEST` nguyên vẹn), `Org 3` (`MEEHOA TIME - UAT Bản Chính`: `QLUAT01`, `QLUATAD`, `NVUAT01`, `NVUAT02`, `NVMAIN01`) | RLS chặt theo `organization_id` | Chờ lệnh chủ tiệm dọn cả `3` tổ chức thử trước khi tạo dữ liệu thật (`Mục 2` Runbook). |
+| **Bản xem thử mock cũ (`pages.dev`)** | `VITE_MOCK_ACCEPTANCE=1` (chỉ trình duyệt) | Không nối Supabase | Không dùng cho nghiệm thu nối kho. |
 
 ---
 
-## 2. Hướng dẫn ngắn để anh thử tại tiệm trên Safari iPhone
+## 2. Xác minh Safari thực địa (không cần lặp lại bài Pilot) & tài khoản dự phòng trên bản chính
 
-*(Dùng bản nối kho thật **`https://meehoa-time-staging.meehoasg.workers.dev/`**, tuyệt đối không dùng bản giả trình duyệt. Thông tin đăng nhập tài khoản giả `NVTEST` và `QLTEST` được lưu cục bộ trong tệp tạm ở máy, không đưa lên git/báo cáo).*
-
-### Các ca thử đã xếp sẵn cho `NVTEST` (giờ Việt Nam UTC+7, địa điểm `10.7932193, 106.7037517`, bán kính `120m`)
-- `2026-12-08 22:00 → 2026-12-09 01:00` (*Ca thử iPhone tối 08/12*)
-- `2026-12-09 08:00 → 2026-12-09 18:00` (*Ca thử iPhone 09/12*)
-- `2026-12-10 10:00 → 2026-12-10 18:00` (*Ca thử iPhone 10/12*)
-- `2026-12-11 10:00 → 2026-12-11 18:00` (*Ca thử iPhone 11/12*)
-
-### Kịch bản 5 bước tại tiệm
-1. **Mở khóa & đăng nhập:** Mở `https://meehoa-time-staging.meehoasg.workers.dev/` bằng **Safari trên iPhone** → nhập email OTP (`workjocelyn7@gmail.com`) để qua lớp Cloudflare Access → đăng nhập bằng tài khoản giả **`NVTEST`**.
-2. **Xác nhận hiện đúng ca trên kho:** Vào tab **`Chấm công GPS`**, kiểm tra footer hiện **`Supabase Cloud (Singapore)`** và thẻ ca hiện đúng ca được xếp (ví dụ `22:00 — 01:00 (+1 ngày)` hoặc `08:00 — 18:00`, không cố định `10:00–18:00`).
-3. **Thử trong vùng `120m` — Chấm vào:** Đứng trong tiệm (bật *Vị trí chính xác* cho Safari) → bấm **`Bấm Check-in bằng GPS`** → đợi máy chủ xác nhận hiển thị giờ check-in.
-4. **Thử trong vùng `120m` — Chấm ra & tải lại trang:** Bấm **Check-out** → **tải lại trang Safari (`Reload`)** → kiểm tra giờ check-in/check-out và trạng thái ca/giờ công **vẫn còn nguyên**.
-5. **Báo lại cho agent đối chiếu kho:** Nhắn lại sau khi thử xong để agent truy vấn bảng `attendance_events` trên `kuawjxyzmbdnrrzbadob` xác nhận mỗi lượt `check_in` / `check_out` **chỉ lưu đúng 1 dòng**, không trùng.
+- **Không yêu cầu thử lại bài GPS pilot:** Anh đã xác minh thành công GPS thật tại tiệm trên bản pilot (`meehoa-time-pilot`, `NVPILOT01`, `1` lượt vào lúc `12:54:07` và `1` lượt ra lúc `12:54:13` ngày `09/12`, vẫn giữ nguyên vẹn trên D1 `meehoa-time-pilot-db`).
+- **Tài khoản sạch tùy chọn trên bản chính (`Org 3`, không bắt buộc):** nếu muốn kiểm tra thêm `1` lượt Safari iPhone trực tiếp trên hệ thống chính trước khi mở web thật, dùng cổng nhân viên không OTP **`https://meehoa-time-employee.meehoasg.workers.dev/`** với mã **`NVMAIN01`** (ca xếp sẵn `09/12 20:00–23:00`, `10/12 09:00–17:00`, `11/12 09:00–17:00`; mật khẩu thử ngẫu nhiên lưu riêng trong tệp bảo mật `chmod 600` ngoài git để chuyển qua kênh an toàn khi cần).
+- **Bảo toàn dữ liệu thử:** `Org 1` (`QL01`), `Org 2` (`QLTEST`/`NVTEST`, `4/4` ca `scheduled`, `0` events) và `pilot-worker` D1 đều còn nguyên vẹn 100%.
 
 ---
 
@@ -43,18 +36,21 @@
 1. **Lỗi nạp biến môi trường (`lib/supabase.ts`):** trước đây kiểm tra `'env' in import.meta`, khiến bản tĩnh `build:static` báo `"Supabase chưa được cấu hình"`. Đã sửa sang đọc trực tiếp `import.meta.env?.VITE_*`; xác minh bundle không còn `'env' in import.meta` và không chứa `mock-acceptance-store`.
 2. **Làm rõ màn hình `Duyệt đơn` (`ApprovalsTab`, `data-service.ts`, `202612090001`):** tách riêng `Thiếu lượt chấm`, `Tăng ca` và `Lịch sử đã xử lý`; hiển thị người gửi, ngày, ca lịch, giờ vào/ra thực tế gốc và tác động giờ công; phân biệt `Cảnh báo tự động từ hệ thống` với giải trình/đơn OT nhân viên; hiển thị rõ `Chưa có giải trình` và chặn duyệt mù (`EXPLICIT_PAYABLE_CONFIRMATION_REQUIRED`), không tự cộng đủ ca; thay `"Duyệt & Cộng Payable"` bằng `Xem & xác nhận giờ công` và `Duyệt <phút> phút tăng ca`; giữ nguyên giờ chấm gốc và lưu người duyệt, thời điểm, ghi chú.
 3. **Chức năng `Đổi ca` 2 chiều trong `Lịch làm` (`ScheduleTab`, `shift_swap_requests`, `202612090001`):** hoán đổi trực tiếp 2 ca đã xếp giữa 2 nhân viên (không có làm thay 1 chiều, không cần quản lý duyệt, không vào `Duyệt đơn`); hiển thị rõ lịch TRƯỚC/SAU; giữ nguyên lịch khi chờ/từ chối/hủy; khi đồng ý khóa transaction kiểm tra lại đúng người, đúng giờ, chưa bắt đầu, chưa chấm công, không trùng lịch (kể cả ca qua đêm) và tự hủy yêu cầu cạnh tranh; lưu lịch trước/sau, người đồng ý và thời điểm đổi.
-4. **Sửa race condition reset tab sau đăng nhập (`app/page.tsx`):** gắn `loadedUserIdRef` và bỏ qua `TOKEN_REFRESHED` để `checkAuthAndLoad()` chỉ gán tab mặc định một lần khi chuyển tài khoản, không đẩy người dùng quay lại `Tổng quan` khi chuyển sang `Duyệt đơn` hay `Lịch làm`. Phiên bản staging hiện tại là **`4405c130-00e7-440b-a70f-e36a50ce854f`** trên `meehoa-time-staging.meehoasg.workers.dev`.
+4. **Sửa race condition reset tab sau đăng nhập (`app/page.tsx`):** gắn `loadedUserIdRef` và bỏ qua `TOKEN_REFRESHED` để `checkAuthAndLoad()` chỉ gán tab mặc định một lần khi chuyển tài khoản, không đẩy người dùng quay lại `Tổng quan` khi chuyển sang `Duyệt đơn` hay `Lịch làm`. Hai Worker thử hiện tại nối `kuawjxyzmbdnrrzbadob` là `7cfd0faf-bbe0-46e0-a80a-a4a7b351aa5a` (`meehoa-time-staging`) và `d1428e5c-f517-4e70-9999-875e409025af` (`meehoa-time-employee`).
 5. **Mục `Nhân lương theo ngày` & `Làm thêm ngoài ca 1×` (`202612090003`):**
    - Trong **`Cài đặt → Nhân lương theo ngày`**: **chỉ Chủ tiệm (`owner`)** được cài/đổi/đưa về `1×` cho 1 ngày, nhiều ngày lẻ hoặc khoảng ngày; ngày không cài tính `1×`; ghi đè ngày cũ không nhân chồng; lưu `day_multiplier_histories`; tự hiện nhãn trên `Lịch làm` (gồm ca qua nửa đêm tách theo ngày VN và thẻ `Đổi ca`) và tách dòng tiền trên `Bảng lương`; không tính lại kỳ lương đã khóa.
    - **Làm thêm ngoài ca đã xác nhận (bản thử nghiệm):** giữ nguyên giờ chấm gốc và quy tắc trễ tối đa `5` phút; tách dòng riêng tính theo đúng `số phút xác nhận × đơn giá giờ quy đổi (1×)`, không làm tròn xuống và không tự nhân hệ số ngày/OT.
+6. **Sửa dứt điểm hiển thị sau Check-out & tách cổng nhân viên trên hệ thống chính (`selectAttendanceDashboard`, `fetchAttendanceDashboard`, `employee-login` v2, `20261209062632`):**
+   - Trước đây `fetchAttendanceShift` tự đôn ca ngày mai sau khi ca hôm nay `completed`, làm mất giờ vào/ra và khiến ca ngày mai trông như phải chấm ngay. Hiện đã tách 3 vùng rõ ràng ở `CheckinTab`: `activeShift` (đang mở chấm trong cửa sổ `[-2h, +6h]`), `completedTodayShifts` (**`ĐÃ HOÀN THÀNH CA HÔM NAY`** giữ nguyên giờ vào/ra gốc sau tải lại), và `nextShift` (**`CA TIẾP THEO`** chỉ đọc, không có nút chấm; ca thứ 2 trong ngày vẫn mở chấm khi tới giờ).
+   - Bổ sung `VITE_PORTAL_MODE=employee` + kiểm tra máy chủ ở `employee-login` v2 (`403 MANAGER_PORTAL_REQUIRED`, brute-force `429 TOO_MANY_ATTEMPTS` lưu băm IP trong `public.login_rate_limits`).
 
 ---
 
-## 4. Đối chiếu cấu trúc, lịch sử cài đặt `10/10` & lưu trữ mã nguồn
+## 4. Đối chiếu cấu trúc, lịch sử cài đặt `11/11` & lưu trữ mã nguồn
 
-- **Lưu trữ bản mã đã kiểm thử:** Toàn bộ mã nguồn, `10` file SQL migration, Edge Functions và bộ tài liệu vận hành/bảo mật/bảng chốt lương ([GO_LIVE_AND_SECURITY_RUNBOOK.md](./GO_LIVE_AND_SECURITY_RUNBOOK.md)) được lưu kiểm soát phiên bản trên nhánh **`fix/meehoa-time-recovery`** của repo `https://github.com/AlexT-tech98/meehoa-time` (chưa merge vào `main`).
-- **Đối chiếu lịch sử cài đặt để lần sau KHÔNG chạy lại 10 bước đã cài:**
-  - Bảng `supabase_migrations.schema_migrations` trên `kuawjxyzmbdnrrzbadob` đã được căn khớp **1:1** với tiền tố 10 file trong `supabase/migrations/`:
+- **Lưu trữ bản mã đã kiểm thử:** Toàn bộ mã nguồn, `11` file SQL migration, Edge Functions và bộ tài liệu vận hành/bảo mật/bảng chốt lương ([GO_LIVE_AND_SECURITY_RUNBOOK.md](./GO_LIVE_AND_SECURITY_RUNBOOK.md)) được lưu kiểm soát phiên bản trên nhánh **`fix/meehoa-time-recovery`** của repo `https://github.com/AlexT-tech98/meehoa-time` (chưa merge vào `main`).
+- **Đối chiếu lịch sử cài đặt để lần sau KHÔNG chạy lại 11 bước đã cài:**
+  - Bảng `supabase_migrations.schema_migrations` trên `kuawjxyzmbdnrrzbadob` đã khớp **1:1** với tiền tố 11 file trong `supabase/migrations/`:
     1. `202609160001` — `202609160001_initial_schema`
     2. `202609160002` — `202609160002_functions`
     3. `202609160003` — `202609160003_v1_complete_schema`
@@ -65,8 +61,9 @@
     8. `202612090001` — `202612090001_approvals_and_shift_swap`
     9. `202612090002` — `202612090002_security_role_hardening`
     10. `202612090003` — `202612090003_day_multipliers_and_trial_extra_time`
-  - **Cấu trúc đã đối chiếu:** **`19/19` bảng `public`** đã bật RLS (`relrowsecurity = true`), thu hồi toàn bộ quyền `anon` trên tất cả bảng + `payroll_fund_realtime`, thu hồi ghi trực tiếp cho `authenticated` trên các bảng ghi qua RPC (gồm `day_multipliers` & `day_multiplier_histories`), trigger `private.guard_profiles_mutation()` chặn `admin -> owner` và sửa lương ngoài `save_staff_compensation`, view `public.payroll_fund_realtime` bật `{security_invoker=true}`, và 2 Edge Functions `ACTIVE` (`employee-login` `verify_jwt: false`, `admin-staff` v2 `verify_jwt: true`).
-  - Nhờ khớp `version` 1:1, lần triển khai sau bằng `supabase db push` (hoặc tạo migration mới `> 202612090003` khi chốt công thức chính thức) sẽ nhận diện đủ `10/10` và **chỉ chạy phần bổ sung mới**, không chạy lại 10 bước đã cài.
+    11. `20261209062632` — `20261209062632_login_rate_limit`
+  - **Cấu trúc đã đối chiếu:** **`20/20` bảng `public`** đã bật RLS (`relrowsecurity = true`), thu hồi toàn bộ quyền `anon`, `public.login_rate_limits` khóa 0 quyền với `anon`/`authenticated`, thu hồi ghi trực tiếp cho `authenticated` trên các bảng ghi qua RPC, trigger `private.guard_profiles_mutation()`, view `public.payroll_fund_realtime` bật `{security_invoker=true}`, và 2 Edge Functions v2 `ACTIVE` (`employee-login` `verify_jwt: false`, `admin-staff` `verify_jwt: true`).
+  - Nhờ khớp `version` 1:1, lần triển khai sau bằng `supabase db push` (hoặc tạo migration mới `> 20261209062632` khi chốt công thức OT chính thức) sẽ nhận diện đủ `11/11` và **chỉ chạy phần bổ sung mới**, không chạy lại 11 bước đã cài.
 
 ---
 
@@ -83,5 +80,5 @@
 ## 6. Phương án sửa HTTPS riêng cho web thật `chamcong.meehoasg.com` & Rollback (chỉ thực hiện khi duyệt triển khai)
 
 - **Hiện trạng đã xác minh (không đụng lúc này):** DNS `CNAME chamcong.meehoasg.com` → `alext-tech98.github.io.` (`proxied: false`), GitHub Pages đang `https_enforced: false`.
-- **Cách sửa cô lập khi được duyệt:** giữ nguyên `CNAME` DNS-only trên Cloudflare (không đụng OPS) → Remove rồi nhập lại `chamcong.meehoasg.com` trong GitHub Pages Custom domain → kiểm tra TLS HTTP `200` → bật **Enforce HTTPS**, trỏ GitHub Variables sang kho sạch đã chốt chính sách, bật `Leaked Password Protection` trên Auth, rồi mới merge `fix/meehoa-time-recovery` vào `main`.
-- **Rollback nhanh (< 2 phút):** `git revert -m 1 <merge_commit_sha>` trên `main` cho giao diện web; giữ nguyên dữ liệu gốc append-only trong `attendance_events`.
+- **Cách sửa cô lập khi được duyệt:** giữ nguyên `CNAME` DNS-only trên Cloudflare (không đụng OPS) → Remove rồi nhập lại `chamcong.meehoasg.com` trong GitHub Pages Custom domain → kiểm tra TLS HTTP `200` → bật **Enforce HTTPS**, tắt `disable_signup: false` trên Supabase Auth (`disable_signup: true`), chốt công thức OT chính thức, dọn `3` tổ chức thử & kiểm tra GitHub Variables trỏ đúng `kuawjxyzmbdnrrzbadob`, rồi mới merge `fix/meehoa-time-recovery` vào `main`.
+- **Rollback nhanh (< 2 phút) & đối soát song song kỳ đầu:** `git revert -m 1 <merge_commit_sha>` trên `main` cho giao diện web; giữ nguyên dữ liệu gốc append-only trong `attendance_events`; giữ mở kỳ lương đầu đến khi đối soát khớp thủ công 100% trước khi bấm `Khóa kỳ lương`.

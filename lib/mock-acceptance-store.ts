@@ -1,8 +1,10 @@
 import { formatActualPunchSummary } from './data-service';
-import { distanceMeters, splitShiftByVnDate } from './time-engine';
+import { distanceMeters, selectAttendanceDashboard, splitShiftByVnDate } from './time-engine';
 import type {
   ApprovalItemData,
   DayMultiplierBreakdownEntry,
+  DbAttendanceDashboard,
+  DbAttendanceDashboardShift,
   DbAttendanceEvent,
   DbDayMultiplier,
   DbDayMultiplierHistory,
@@ -665,14 +667,20 @@ export function mockFetchTodayAttendance(employeeId: string): DbAttendanceEvent[
     .sort((a, b) => new Date(b.occurred_at).getTime() - new Date(a.occurred_at).getTime());
 }
 
-export function mockFetchAttendanceShift(employeeId: string): DbShift | null {
+export function mockFetchAttendanceDashboard(employeeId: string): DbAttendanceDashboard {
   const actor = currentActor();
-  if (!actor) return null;
-  if (actor.id !== employeeId && !isManagerRole(actor.role)) return null;
-
   const curMs = nowMs();
-  const minMs = curMs - 18 * 3600 * 1000;
-  const maxMs = curMs + 18 * 3600 * 1000;
+  const empty: DbAttendanceDashboard = {
+    todayVn: vnLocalIsoDate(curMs),
+    activeShift: null,
+    completedTodayShifts: [],
+    nextShift: null,
+  };
+  if (!actor) return empty;
+  if (actor.id !== employeeId && !isManagerRole(actor.role)) return empty;
+
+  const minMs = curMs - 24 * 3600 * 1000;
+  const maxMs = curMs + 7 * 24 * 3600 * 1000;
   const candidates = state.shifts
     .filter(
       (s) =>
@@ -683,25 +691,57 @@ export function mockFetchAttendanceShift(employeeId: string): DbShift | null {
     )
     .sort((a, b) => new Date(a.starts_at).getTime() - new Date(b.starts_at).getTime());
 
-  if (candidates.length === 0) return null;
+  const eventsByShift = new Map<string, DbAttendanceEvent[]>();
+  for (const s of candidates) {
+    eventsByShift.set(s.id, mockFetchAttendanceForShift(s.id));
+  }
 
-  const inProgress = candidates.find(
-    (s) =>
-      s.status === 'in_progress' &&
-      curMs <= new Date(s.ends_at).getTime() + 6 * 3600 * 1000,
+  const view = selectAttendanceDashboard(candidates, eventsByShift, curMs, 'Asia/Ho_Chi_Minh');
+  const enrich = (
+    s: (DbShift & { events: DbAttendanceEvent[] }) | null,
+  ): DbAttendanceDashboardShift | null => {
+    if (!s) return null;
+    const ot = mockFetchShiftOvertimeRequest(s.id);
+    return {
+      ...s,
+      overtimeRequest: ot
+        ? {
+            id: ot.id,
+            organization_id: ot.organization_id,
+            shift_id: ot.shift_id,
+            employee_id: ot.employee_id,
+            requested_minutes: ot.requested_minutes,
+            approved_minutes: ot.approved_minutes,
+            reason: ot.reason,
+            status: ot.status,
+            created_at: ot.created_at,
+          }
+        : null,
+    };
+  };
+
+  return {
+    todayVn: view.todayVn,
+    activeShift: enrich(view.activeShift),
+    completedTodayShifts: view.completedTodayShifts
+      .map(enrich)
+      .filter((s): s is DbAttendanceDashboardShift => Boolean(s)),
+    nextShift: view.nextShift
+      ? {
+          ...(enrich(view.nextShift) as DbAttendanceDashboardShift),
+          punchOpensAt: view.nextShift.punchOpensAt,
+        }
+      : null,
+  };
+}
+
+export function mockFetchAttendanceShift(employeeId: string): DbShift | null {
+  const dash = mockFetchAttendanceDashboard(employeeId);
+  return (
+    dash.activeShift ??
+    dash.completedTodayShifts[dash.completedTodayShifts.length - 1] ??
+    null
   );
-  if (inProgress) return inProgress;
-
-  const punchable = candidates.find((s) => {
-    if (s.status === 'completed' || s.status === 'approved') return false;
-    const sMs = new Date(s.starts_at).getTime() - 2 * 3600 * 1000;
-    const eMs = new Date(s.ends_at).getTime() + 6 * 3600 * 1000;
-    return curMs >= sMs && curMs <= eMs;
-  });
-  if (punchable) return punchable;
-
-  const upcoming = candidates.find((s) => new Date(s.starts_at).getTime() >= curMs);
-  return upcoming ?? candidates[candidates.length - 1] ?? null;
 }
 
 export function mockCaptureAttendance(input: {
@@ -2273,6 +2313,7 @@ export interface MockAcceptanceAdapter {
   fetchWageHistories: typeof mockFetchWageHistories;
   fetchTodayAttendance: typeof mockFetchTodayAttendance;
   fetchAttendanceForShift: typeof mockFetchAttendanceForShift;
+  fetchAttendanceDashboard: typeof mockFetchAttendanceDashboard;
   fetchAttendanceShift: typeof mockFetchAttendanceShift;
   captureAttendance: (input: Parameters<typeof mockCaptureAttendance>[0]) => DbAttendanceEvent;
   fetchShiftsForRange: typeof mockFetchShiftsForRange;
@@ -2351,6 +2392,7 @@ export function createMockAdapter(): MockAcceptanceAdapter {
     fetchWageHistories: () => mockFetchWageHistories(),
     fetchTodayAttendance: (employeeId) => mockFetchTodayAttendance(employeeId),
     fetchAttendanceForShift: (shiftId) => mockFetchAttendanceForShift(shiftId),
+    fetchAttendanceDashboard: (employeeId) => mockFetchAttendanceDashboard(employeeId),
     fetchAttendanceShift: (employeeId) => mockFetchAttendanceShift(employeeId),
     captureAttendance: (input) => {
       const res = mockCaptureAttendance(input);

@@ -8,6 +8,10 @@ const corsHeaders = {
 }
 const jsonHeaders = { ...corsHeaders, 'Content-Type': 'application/json' }
 
+const RATE_WINDOW_SECONDS = 15 * 60
+const MAX_ATTEMPTS_PER_CODE_IP = 5
+const MAX_ATTEMPTS_PER_IP = 10
+
 function getManagedKey(envName: string, fallbackName: string): string {
   const raw = Deno.env.get(envName)
   if (raw) {
@@ -26,8 +30,28 @@ function getManagedKey(envName: string, fallbackName: string): string {
   return Deno.env.get(fallbackName) ?? ''
 }
 
-function reply(body: unknown, status = 200) {
-  return new Response(JSON.stringify(body), { status, headers: jsonHeaders })
+function reply(body: unknown, status = 200, extraHeaders: Record<string, string> = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...jsonHeaders, ...extraHeaders },
+  })
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  const bytes = new TextEncoder().encode(value)
+  const digest = await crypto.subtle.digest('SHA-256', bytes)
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('')
+}
+
+function extractClientIp(req: Request): string {
+  return (
+    req.headers.get('cf-connecting-ip') ||
+    req.headers.get('x-real-ip') ||
+    req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+    'unknown-ip'
+  )
 }
 
 Deno.serve(async (req: Request) => {
@@ -48,26 +72,67 @@ Deno.serve(async (req: Request) => {
 
   const employeeCode = String(body.employeeCode ?? '').trim().toUpperCase()
   const password = String(body.password ?? '')
-  if (!/^[A-Z0-9_-]{2,20}$/.test(employeeCode) || !password) {
-    return reply({ error: 'INVALID_CREDENTIALS' }, 401)
-  }
+  const portal = String(body.portal ?? '').trim().toLowerCase()
 
   const admin = createClient(url, secretKey, {
     auth: { persistSession: false, autoRefreshToken: false },
   })
 
-  // Employee codes are unique inside an organization. MEEHOA TIME currently has
-  // one organization; if a second org is added later the login ID should be
-  // namespaced before enabling it for that org.
+  const ipHash = await sha256Hex(`meehoa-time-login-rl-v1:${extractClientIp(req)}`)
+  const cutoffIso = new Date(Date.now() - RATE_WINDOW_SECONDS * 1000).toISOString()
+
+  await admin.from('login_rate_limits').delete().lt('attempted_at', cutoffIso)
+
+  const { count: codeCount } = await admin
+    .from('login_rate_limits')
+    .select('id', { count: 'exact', head: true })
+    .eq('ip_hash', ipHash)
+    .eq('employee_code', employeeCode || '__INVALID__')
+    .gte('attempted_at', cutoffIso)
+
+  const { count: ipCount } = await admin
+    .from('login_rate_limits')
+    .select('id', { count: 'exact', head: true })
+    .eq('ip_hash', ipHash)
+    .gte('attempted_at', cutoffIso)
+
+  if ((codeCount ?? 0) >= MAX_ATTEMPTS_PER_CODE_IP || (ipCount ?? 0) >= MAX_ATTEMPTS_PER_IP) {
+    return reply(
+      { error: 'TOO_MANY_ATTEMPTS', retryAfterSeconds: RATE_WINDOW_SECONDS },
+      429,
+      { 'Retry-After': String(RATE_WINDOW_SECONDS) },
+    )
+  }
+
+  if (!/^[A-Z0-9_-]{2,20}$/.test(employeeCode) || !password || password.length > 128) {
+    await admin.from('login_rate_limits').insert({
+      ip_hash: ipHash,
+      employee_code: employeeCode || '__INVALID__',
+    })
+    return reply({ error: 'INVALID_CREDENTIALS' }, 401)
+  }
+
   const { data: profiles, error: profileError } = await admin
     .from('profiles')
-    .select('id, email, active')
+    .select('id, email, role, active')
     .eq('employee_code', employeeCode)
     .eq('active', true)
     .limit(2)
 
   if (profileError || !profiles || profiles.length !== 1 || !profiles[0].email) {
+    await admin.from('login_rate_limits').insert({
+      ip_hash: ipHash,
+      employee_code: employeeCode,
+    })
     return reply({ error: 'INVALID_CREDENTIALS' }, 401)
+  }
+
+  if (portal === 'employee' && profiles[0].role !== 'employee') {
+    await admin.from('login_rate_limits').insert({
+      ip_hash: ipHash,
+      employee_code: employeeCode,
+    })
+    return reply({ error: 'MANAGER_PORTAL_REQUIRED' }, 403)
   }
 
   const authClient = createClient(url, publishableKey, {
@@ -79,8 +144,18 @@ Deno.serve(async (req: Request) => {
   })
 
   if (error || !data.session || data.user.id !== profiles[0].id) {
+    await admin.from('login_rate_limits').insert({
+      ip_hash: ipHash,
+      employee_code: employeeCode,
+    })
     return reply({ error: 'INVALID_CREDENTIALS' }, 401)
   }
+
+  await admin
+    .from('login_rate_limits')
+    .delete()
+    .eq('ip_hash', ipHash)
+    .eq('employee_code', employeeCode)
 
   return reply({
     access_token: data.session.access_token,

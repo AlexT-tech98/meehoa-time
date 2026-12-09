@@ -1,9 +1,14 @@
 /// <reference types="vite/client" />
 
 import { supabase, hasSupabase } from './supabase';
+import { selectAttendanceDashboard } from './time-engine';
 import type { DbWageHistoryRow, MockAcceptanceAdapter } from './mock-acceptance-store';
 
 export type { DbWageHistoryRow, MockAcceptanceAdapter };
+
+export function isEmployeePortalMode(): boolean {
+  return import.meta.env?.VITE_PORTAL_MODE === 'employee';
+}
 
 export interface DbProfile {
   id: string;
@@ -163,6 +168,18 @@ export interface DbOvertimeRequest {
   reason: string | null;
   status: 'open' | 'submitted' | 'approved' | 'rejected' | 'cancelled';
   created_at: string;
+}
+
+export interface DbAttendanceDashboardShift extends DbShift {
+  events: DbAttendanceEvent[];
+  overtimeRequest: DbOvertimeRequest | null;
+}
+
+export interface DbAttendanceDashboard {
+  todayVn: string;
+  activeShift: DbAttendanceDashboardShift | null;
+  completedTodayShifts: DbAttendanceDashboardShift[];
+  nextShift: (DbAttendanceDashboardShift & { punchOpensAt: string }) | null;
 }
 
 export interface ApprovalItemData {
@@ -425,7 +442,11 @@ export async function signIn(loginId: string, pass: string) {
   }
 
   const identifier = loginId.trim();
+  const employeePortalOnly = isEmployeePortalMode();
   if (identifier.includes('@')) {
+    if (employeePortalOnly) {
+      throw new Error('EMPLOYEE_CODE_REQUIRED');
+    }
     const { data, error } = await supabase.auth.signInWithPassword({
       email: normalizeLoginId(identifier),
       password: pass,
@@ -435,9 +456,26 @@ export async function signIn(loginId: string, pass: string) {
   }
 
   const { data: loginData, error: loginError } = await supabase.functions.invoke('employee-login', {
-    body: { employeeCode: identifier.toUpperCase(), password: pass },
+    body: {
+      employeeCode: identifier.toUpperCase(),
+      password: pass,
+      portal: employeePortalOnly ? 'employee' : 'all',
+    },
   });
   if (loginError || !loginData?.access_token || !loginData?.refresh_token) {
+    const errCtx = (loginError as { context?: Response } | null)?.context;
+    if (errCtx && typeof errCtx.clone === 'function') {
+      const payload = (await errCtx
+        .clone()
+        .json()
+        .catch(() => null)) as { error?: string } | null;
+      if (payload?.error === 'TOO_MANY_ATTEMPTS' || errCtx.status === 429) {
+        throw new Error('TOO_MANY_ATTEMPTS');
+      }
+      if (payload?.error === 'MANAGER_PORTAL_REQUIRED' || errCtx.status === 403) {
+        throw new Error('MANAGER_PORTAL_REQUIRED');
+      }
+    }
     throw new Error('Invalid login credentials');
   }
 
@@ -810,18 +848,26 @@ export async function fetchAttendanceForShift(shiftId: string): Promise<DbAttend
   return data as DbAttendanceEvent[];
 }
 
-export async function fetchAttendanceShift(
+export async function fetchAttendanceDashboard(
   employeeId: string,
-): Promise<DbShift | null> {
+  timeZone = 'Asia/Ho_Chi_Minh',
+): Promise<DbAttendanceDashboard> {
   const mock = await getMockAdapter();
-  if (mock) return mock.fetchAttendanceShift(employeeId);
-  if (!hasSupabase || !supabase) return null;
+  if (mock) return mock.fetchAttendanceDashboard(employeeId);
 
   const nowMs = Date.now();
-  const minIso = new Date(nowMs - 18 * 3600 * 1000).toISOString();
-  const maxIso = new Date(nowMs + 18 * 3600 * 1000).toISOString();
+  const empty: DbAttendanceDashboard = {
+    todayVn: new Date(nowMs).toLocaleDateString('en-CA', { timeZone }),
+    activeShift: null,
+    completedTodayShifts: [],
+    nextShift: null,
+  };
+  if (!hasSupabase || !supabase) return empty;
 
-  const { data, error } = await supabase
+  const minIso = new Date(nowMs - 24 * 3600 * 1000).toISOString();
+  const maxIso = new Date(nowMs + 7 * 24 * 3600 * 1000).toISOString();
+
+  const { data: shiftRows, error: shiftErr } = await supabase
     .from('shifts')
     .select('*')
     .eq('employee_id', employeeId)
@@ -830,27 +876,67 @@ export async function fetchAttendanceShift(
     .lte('starts_at', maxIso)
     .order('starts_at');
 
-  if (error || !data || data.length === 0) return null;
-  const shifts = data as DbShift[];
+  if (shiftErr || !shiftRows || shiftRows.length === 0) return empty;
+  const shifts = shiftRows as DbShift[];
+  const shiftIds = shifts.map((s) => s.id);
 
-  const inProgress = shifts.find(
-    (shift) =>
-      shift.status === 'in_progress' &&
-      nowMs <= new Date(shift.ends_at).getTime() + 6 * 3600 * 1000,
-  );
-  if (inProgress) return inProgress;
+  const [{ data: eventRows }, { data: otRows }] = await Promise.all([
+    supabase
+      .from('attendance_events')
+      .select('*')
+      .in('shift_id', shiftIds)
+      .order('occurred_at', { ascending: true }),
+    supabase.from('overtime_requests').select('*').in('shift_id', shiftIds),
+  ]);
 
-  const punchable = shifts.find((shift) => {
-    if (shift.status === 'completed' || shift.status === 'approved') return false;
-    const starts = new Date(shift.starts_at).getTime() - 2 * 3600 * 1000;
-    const ends = new Date(shift.ends_at).getTime() + 6 * 3600 * 1000;
-    return nowMs >= starts && nowMs <= ends;
-  });
-  if (punchable) return punchable;
+  const eventsByShift = new Map<string, DbAttendanceEvent[]>();
+  for (const row of (eventRows as DbAttendanceEvent[] | null) || []) {
+    if (!row.shift_id) continue;
+    const list = eventsByShift.get(row.shift_id) || [];
+    list.push(row);
+    eventsByShift.set(row.shift_id, list);
+  }
 
+  const otByShift = new Map<string, DbOvertimeRequest>();
+  for (const ot of (otRows as DbOvertimeRequest[] | null) || []) {
+    otByShift.set(ot.shift_id, ot);
+  }
+
+  const view = selectAttendanceDashboard(shifts, eventsByShift, nowMs, timeZone);
+  const attachExtra = (
+    s: (DbShift & { events: DbAttendanceEvent[] }) | null,
+  ): DbAttendanceDashboardShift | null => {
+    if (!s) return null;
+    return {
+      ...s,
+      overtimeRequest: otByShift.get(s.id) || null,
+    };
+  };
+
+  return {
+    todayVn: view.todayVn,
+    activeShift: attachExtra(view.activeShift),
+    completedTodayShifts: view.completedTodayShifts
+      .map(attachExtra)
+      .filter((s): s is DbAttendanceDashboardShift => Boolean(s)),
+    nextShift: view.nextShift
+      ? {
+          ...(attachExtra(view.nextShift) as DbAttendanceDashboardShift),
+          punchOpensAt: view.nextShift.punchOpensAt,
+        }
+      : null,
+  };
+}
+
+export async function fetchAttendanceShift(
+  employeeId: string,
+): Promise<DbShift | null> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.fetchAttendanceShift(employeeId);
+  const dash = await fetchAttendanceDashboard(employeeId);
   return (
-    shifts.find((shift) => new Date(shift.starts_at).getTime() >= nowMs) ||
-    shifts[shifts.length - 1] ||
+    dash.activeShift ??
+    dash.completedTodayShifts[dash.completedTodayShifts.length - 1] ??
     null
   );
 }

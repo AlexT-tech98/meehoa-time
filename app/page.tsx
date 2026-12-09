@@ -49,14 +49,12 @@ import {
   updateShopLocation,
   fetchShopSettings,
   updateShopSettings,
-  fetchAttendanceForShift,
-  fetchAttendanceShift,
+  fetchAttendanceDashboard,
   recordAttendance,
   fetchShiftsForRange,
   saveWeeklyShifts,
   fetchMyExceptions,
   submitExplanation,
-  fetchShiftOvertimeRequest,
   submitOvertimeRequest,
   fetchPendingApprovals,
   reviewApproval,
@@ -74,14 +72,16 @@ import {
   fetchDayMultiplierHistories,
   upsertDayMultipliers,
   removeDayMultiplier,
+  isEmployeePortalMode,
   isMockAcceptanceEnabled,
   provisionStaff,
   bulkProvisionStaff,
   resetStaffPassword,
   ApprovalItemData,
+  DbAttendanceDashboard,
+  DbAttendanceDashboardShift,
   DbDayMultiplier,
   DbDayMultiplierHistory,
-  DbOvertimeRequest,
   DbPayrollLine,
   DbPayrollPeriod,
   DbProfile,
@@ -286,6 +286,15 @@ function formatBusinessError(err: unknown, fallback: string): string {
       'OWNER_REQUIRED_FOR_DAY_MULTIPLIER',
       'Chỉ chủ tiệm (Owner) mới được cài hoặc đổi hệ số nhân lương theo ngày.',
     ],
+    [
+      'TOO_MANY_ATTEMPTS',
+      'Quá nhiều lần đăng nhập sai. Vui lòng đợi ít phút trước khi thử lại.',
+    ],
+    [
+      'MANAGER_PORTAL_REQUIRED',
+      'Cổng này chỉ dành cho tài khoản nhân viên. Quản lý vui lòng đăng nhập ở cổng quản lý.',
+    ],
+    ['EMPLOYEE_CODE_REQUIRED', 'Vui lòng nhập mã nhân viên do cửa hàng cấp (không dùng email).'],
     ['DAY_MULTIPLIER_DATES_REQUIRED', 'Vui lòng chọn ít nhất một ngày để áp dụng hệ số.'],
     ['INVALID_DAY_MULTIPLIER', 'Hệ số nhân lương phải lớn hơn 0 và không vượt quá 10×.'],
     [
@@ -385,14 +394,18 @@ function getWeekDays(referenceDate: Date = new Date()) {
 function LoginScreen({
   onLoginSuccess,
   storeName,
+  externalError,
 }: {
   onLoginSuccess: (userProfile: UserProfile) => void;
   storeName: string;
+  externalError?: string | null;
 }) {
   const [loginId, setLoginId] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const employeePortal = isEmployeePortalMode();
+  const visibleError = errorMsg || externalError || null;
 
   const handleSubmit = async (e: React.SyntheticEvent) => {
     e.preventDefault();
@@ -407,6 +420,13 @@ function LoginScreen({
       if (data?.session?.user) {
         const prof = await fetchProfile(data.session.user.id);
         if (prof) {
+          if (employeePortal && prof.role !== 'employee') {
+            await signOut();
+            setErrorMsg(
+              'Cổng này chỉ dành cho tài khoản nhân viên. Quản lý vui lòng đăng nhập ở cổng quản lý.',
+            );
+            return;
+          }
           const user = mapDbProfileToUser(prof, storeName);
           onLoginSuccess(user);
         } else {
@@ -419,7 +439,7 @@ function LoginScreen({
       if (msg.includes('Invalid login credentials')) {
         setErrorMsg('Mã nhân viên hoặc mật khẩu không chính xác. Vui lòng kiểm tra lại.');
       } else {
-        setErrorMsg(msg);
+        setErrorMsg(formatBusinessError(err, msg));
       }
     } finally {
       setLoading(false);
@@ -461,7 +481,9 @@ function LoginScreen({
             {storeName}
           </p>
           <p className="text-xs text-muted-foreground mt-2 max-w-xs mx-auto">
-            Hệ thống Chấm công GPS Geofence, Xếp lịch ca & Quản lý lương
+            {employeePortal
+              ? 'Cổng nhân viên · Xem lịch làm & Chấm công GPS 120m'
+              : 'Hệ thống Chấm công GPS Geofence, Xếp lịch ca & Quản lý lương'}
           </p>
         </div>
 
@@ -492,16 +514,18 @@ function LoginScreen({
           )}
 
           <div className="mb-6">
-            <h2 className="text-lg font-bold text-foreground">Đăng nhập hệ thống</h2>
+            <h2 className="text-lg font-bold text-foreground">
+              {employeePortal ? 'Đăng nhập nhân viên' : 'Đăng nhập hệ thống'}
+            </h2>
             <p className="text-xs text-muted-foreground mt-0.5">
               Nhập mã nhân viên và mật khẩu được cấp để bắt đầu
             </p>
           </div>
 
-          {errorMsg && (
+          {visibleError && (
             <div className="mb-5 rounded-2xl border border-rose-200 bg-rose-50 p-4 text-xs font-medium text-rose-700 flex items-start gap-2.5">
               <AlertCircle className="size-4 shrink-0 mt-0.5" />
-              <span>{errorMsg}</span>
+              <span>{visibleError}</span>
             </div>
           )}
 
@@ -517,7 +541,7 @@ function LoginScreen({
                 required
                 value={loginId}
                 onChange={(e) => setLoginId(e.target.value.toUpperCase())}
-                placeholder="Ví dụ: QL01 hoặc NV01"
+                placeholder={employeePortal ? 'Ví dụ: NV01' : 'Ví dụ: QL01 hoặc NV01'}
                 className="h-12 w-full rounded-2xl border border-input bg-background px-4 text-sm outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20"
               />
             </div>
@@ -559,7 +583,7 @@ function LoginScreen({
           <div className="mt-6 pt-5 border-t text-center text-xs text-muted-foreground">
             <p>Chưa có tài khoản hoặc quên mật khẩu?</p>
             <p className="mt-1 font-semibold text-emerald-800">
-              Vui lòng liên hệ Quản lý cửa hàng (QL01)
+              Vui lòng liên hệ Quản lý cửa hàng
             </p>
           </div>
         </div>
@@ -585,6 +609,7 @@ export default function Home() {
 
   const [tab, setTab] = useState<Tab>('overview');
   const [toast, setToast] = useState<string>('');
+  const [portalError, setPortalError] = useState<string | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
 
   const [staffList, setStaffList] = useState<UserProfile[]>([]);
@@ -630,6 +655,18 @@ export default function Home() {
     if (session?.user) {
       const prof = await fetchProfile(session.user.id);
       if (prof) {
+        if (isEmployeePortalMode() && prof.role !== 'employee') {
+          await signOut();
+          loadedUserIdRef.current = null;
+          setActiveUser(null);
+          setCurrentUserProfile(null);
+          setPortalError(
+            'Cổng nhân viên chỉ dành cho tài khoản nhân viên. Quản lý vui lòng đăng nhập ở cổng quản lý.',
+          );
+          setAuthChecking(false);
+          return;
+        }
+        setPortalError(null);
         const loc = await fetchShopLocation();
         const st = await fetchShopSettings();
 
@@ -1296,7 +1333,9 @@ export default function Home() {
     return (
       <LoginScreen
         storeName={shopSettings.storeName}
+        externalError={portalError}
         onLoginSuccess={(user) => {
+          setPortalError(null);
           loadedUserIdRef.current = user.id;
           setTab(user.role === 'owner' || user.role === 'admin' ? 'overview' : 'checkin');
           setActiveUser(user);
@@ -3578,8 +3617,20 @@ function PayrollTab({
 
 function formatPunchTime(iso: string) {
   return new Date(iso).toLocaleTimeString('vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh',
     hour: '2-digit',
     minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+}
+
+function formatVnShortDate(iso: string) {
+  return new Date(iso).toLocaleDateString('vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
   });
 }
 
@@ -3597,6 +3648,7 @@ function CheckinTab({
     maxGpsAccuracy?: number;
     storeName: string;
     requireGeofence?: boolean;
+    timezone?: string;
   };
   onPunchRecorded: (ev: 'check_in' | 'check_out') => void | Promise<void>;
   onExceptionSubmitted?: () => void | Promise<void>;
@@ -3609,14 +3661,10 @@ function CheckinTab({
   } | null>(null);
   const [distanceToShop, setDistanceToShop] = useState<number | null>(null);
   const [gpsError, setGpsError] = useState<string | null>(null);
-  const [checkedIn, setCheckedIn] = useState(false);
-  const [checkInTime, setCheckInTime] = useState<string | null>(null);
-  const [checkOutTime, setCheckOutTime] = useState<string | null>(null);
-  const [extraAfterShiftMinutes, setExtraAfterShiftMinutes] = useState(0);
-  const [shiftOtRequest, setShiftOtRequest] = useState<DbOvertimeRequest | null>(null);
-  const [otReason, setOtReason] = useState('');
-  const [submittingOt, setSubmittingOt] = useState(false);
-  const [currentShift, setCurrentShift] = useState<Awaited<ReturnType<typeof fetchAttendanceShift>>>(null);
+  const [lastPunchNotice, setLastPunchNotice] = useState<string | null>(null);
+  const [dashboard, setDashboard] = useState<DbAttendanceDashboard | null>(null);
+  const [otReasonByShift, setOtReasonByShift] = useState<Record<string, string>>({});
+  const [submittingOtShiftId, setSubmittingOtShiftId] = useState<string | null>(null);
   const [myExceptions, setMyExceptions] = useState<EmployeeExceptionItem[]>([]);
   const [explainingId, setExplainingId] = useState<string | null>(null);
   const [explanationMsg, setExplanationMsg] = useState('');
@@ -3628,66 +3676,52 @@ function CheckinTab({
   );
   const maxAccuracy = shopSettings.maxGpsAccuracy ?? 150;
   const activeUserId = activeUser.id;
+  const shopTimezone = shopSettings.timezone || 'Asia/Ho_Chi_Minh';
 
-  const loadShiftSnapshot = useCallback(async (employeeId: string) => {
-    const shift = await fetchAttendanceShift(employeeId);
-    let isCheckedIn = false;
-    let inTime: string | null = null;
-    let outTime: string | null = null;
-    let extraMins = 0;
-    let otReq: DbOvertimeRequest | null = null;
-    let coords: { lat: number; lng: number; accuracy: number } | null = null;
-    let dist: number | null = null;
-
-    if (shift) {
-      const [events, existingOt] = await Promise.all([
-        fetchAttendanceForShift(shift.id),
-        fetchShiftOvertimeRequest(shift.id),
+  const loadShiftSnapshot = useCallback(
+    async (employeeId: string) => {
+      const [dash, excs] = await Promise.all([
+        fetchAttendanceDashboard(employeeId, shopTimezone),
+        fetchMyExceptions(employeeId),
       ]);
-      const checkInEvt = events.find((e) => e.event === 'check_in');
-      const checkOutEvt = events.find((e) => e.event === 'check_out');
-      const latest = events[events.length - 1];
-      isCheckedIn = Boolean(checkInEvt && !checkOutEvt);
-      inTime = checkInEvt ? formatPunchTime(checkInEvt.occurred_at) : null;
-      outTime = checkOutEvt ? formatPunchTime(checkOutEvt.occurred_at) : null;
-      otReq = existingOt;
-      if (checkOutEvt) {
-        const diffMs =
-          new Date(checkOutEvt.occurred_at).getTime() - new Date(shift.ends_at).getTime();
-        extraMins = Math.max(0, Math.floor(diffMs / 60000));
-      }
-      if (latest?.latitude != null && latest?.longitude != null) {
+      const allRelevant = [
+        ...(dash.activeShift ? [dash.activeShift] : []),
+        ...dash.completedTodayShifts,
+      ];
+      let coords: { lat: number; lng: number; accuracy: number } | null = null;
+      let dist: number | null = null;
+      const latestEvent = allRelevant
+        .flatMap((s) => s.events)
+        .sort((a, b) => Date.parse(b.occurred_at) - Date.parse(a.occurred_at))[0];
+      if (latestEvent?.latitude != null && latestEvent?.longitude != null) {
         coords = {
-          lat: latest.latitude,
-          lng: latest.longitude,
-          accuracy: Math.round(latest.accuracy_meters || 0),
+          lat: latestEvent.latitude,
+          lng: latestEvent.longitude,
+          accuracy: Math.round(latestEvent.accuracy_meters || 0),
         };
       }
-      if (typeof latest?.distance_meters === 'number') {
-        dist = Math.round(latest.distance_meters);
+      if (typeof latestEvent?.distance_meters === 'number') {
+        dist = Math.round(latestEvent.distance_meters);
       }
-    }
+      return { dash, excs, coords, dist };
+    },
+    [shopTimezone],
+  );
 
-    const excs = await fetchMyExceptions(employeeId);
-    return { shift, isCheckedIn, inTime, outTime, extraMins, otReq, coords, dist, excs };
-  }, []);
-
-  const refreshShiftState = useCallback(async (employeeId: string) => {
-    try {
-      const snap = await loadShiftSnapshot(employeeId);
-      setCurrentShift(snap.shift);
-      setCheckedIn(snap.isCheckedIn);
-      setCheckInTime(snap.inTime);
-      setCheckOutTime(snap.outTime);
-      setExtraAfterShiftMinutes(snap.extraMins);
-      setShiftOtRequest(snap.otReq);
-      if (snap.coords) setUserCoords(snap.coords);
-      if (snap.dist !== null) setDistanceToShop(snap.dist);
-      setMyExceptions(snap.excs);
-    } catch (err) {
-      console.warn('Failed to load shift state:', err);
-    }
-  }, [loadShiftSnapshot]);
+  const refreshShiftState = useCallback(
+    async (employeeId: string) => {
+      try {
+        const snap = await loadShiftSnapshot(employeeId);
+        setDashboard(snap.dash);
+        setMyExceptions(snap.excs);
+        if (snap.coords) setUserCoords(snap.coords);
+        if (snap.dist !== null) setDistanceToShop(snap.dist);
+      } catch (err) {
+        console.warn('Failed to load shift state:', err);
+      }
+    },
+    [loadShiftSnapshot],
+  );
 
   useEffect(() => {
     let active = true;
@@ -3695,15 +3729,10 @@ function CheckinTab({
       try {
         const snap = await loadShiftSnapshot(activeUserId);
         if (!active) return;
-        setCurrentShift(snap.shift);
-        setCheckedIn(snap.isCheckedIn);
-        setCheckInTime(snap.inTime);
-        setCheckOutTime(snap.outTime);
-        setExtraAfterShiftMinutes(snap.extraMins);
-        setShiftOtRequest(snap.otReq);
+        setDashboard(snap.dash);
+        setMyExceptions(snap.excs);
         if (snap.coords) setUserCoords(snap.coords);
         if (snap.dist !== null) setDistanceToShop(snap.dist);
-        setMyExceptions(snap.excs);
       } catch (err) {
         console.warn('Failed to load shift state:', err);
       }
@@ -3713,9 +3742,14 @@ function CheckinTab({
     };
   }, [activeUserId, loadShiftSnapshot]);
 
+  const activeShift = dashboard?.activeShift ?? null;
+  const completedTodayShifts = dashboard?.completedTodayShifts ?? [];
+  const nextShift = dashboard?.nextShift ?? null;
+
   const handleFetchGpsAndPunch = (eventType: 'check_in' | 'check_out') => {
     setLocating(true);
     setGpsError(null);
+    setLastPunchNotice(null);
 
     if (!navigator.geolocation) {
       setLocating(false);
@@ -3723,9 +3757,9 @@ function CheckinTab({
       return;
     }
 
-    if (!currentShift) {
+    if (!activeShift) {
       setLocating(false);
-      setGpsError('Hiện chưa có ca làm việc hợp lệ được xếp. Vui lòng liên hệ quản lý.');
+      setGpsError('Hiện chưa có ca làm việc mở chấm công. Vui lòng kiểm tra Lịch làm.');
       return;
     }
 
@@ -3754,7 +3788,7 @@ function CheckinTab({
           const saved = await recordAttendance({
             organizationId: activeUser.organizationId || '',
             employeeId: activeUser.id,
-            shiftId: currentShift.id,
+            shiftId: activeShift.id,
             event: eventType,
             lat,
             lng,
@@ -3762,19 +3796,14 @@ function CheckinTab({
           });
 
           const savedTime = formatPunchTime(saved.occurred_at);
-          if (eventType === 'check_in') {
-            setCheckedIn(true);
-            setCheckInTime(savedTime);
-            setCheckOutTime(null);
-            setCurrentShift({ ...currentShift, status: 'in_progress' });
-          } else {
-            setCheckedIn(false);
-            setCheckOutTime(savedTime);
-            setCurrentShift({ ...currentShift, status: 'completed' });
-          }
+          setLastPunchNotice(
+            eventType === 'check_in'
+              ? `Máy chủ đã lưu Check-in lúc ${savedTime}.`
+              : `Máy chủ đã lưu Check-out lúc ${savedTime}.`,
+          );
           setGpsError(null);
-          await onPunchRecorded(eventType);
           await refreshShiftState(activeUserId);
+          await onPunchRecorded(eventType);
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
           if (msg.includes('NETWORK_ERROR')) {
@@ -3843,171 +3872,249 @@ function CheckinTab({
     }
   };
 
-  const handleSubmitOvertime = async (extraMinutes: number) => {
-    if (!currentShift || extraMinutes <= 0) return;
-    setSubmittingOt(true);
+  const handleSubmitOvertime = async (shiftId: string, extraMinutes: number) => {
+    if (!shiftId || extraMinutes <= 0) return;
+    setSubmittingOtShiftId(shiftId);
     setGpsError(null);
     try {
+      const reason = (otReasonByShift[shiftId] || '').trim();
       await submitOvertimeRequest({
-        shiftId: currentShift.id,
+        shiftId,
         requestedMinutes: extraMinutes,
-        reason: otReason.trim() || undefined,
+        reason: reason || undefined,
       });
-      setOtReason('');
+      setOtReasonByShift((prev) => ({ ...prev, [shiftId]: '' }));
       await refreshShiftState(activeUserId);
       if (onExceptionSubmitted) await onExceptionSubmitted();
     } catch (err) {
       setGpsError(err instanceof Error ? err.message : 'Không gửi được yêu cầu tăng ca');
     } finally {
-      setSubmittingOt(false);
+      setSubmittingOtShiftId(null);
     }
   };
 
-  const isInside =
-    distanceToShop !== null ? distanceToShop <= shopSettings.radius : true;
-  const currentShiftLabel = currentShift
-    ? formatShiftRange(currentShift.starts_at, currentShift.ends_at)
-    : 'Chưa có ca hôm nay';
-  const shiftCompleted = currentShift?.status === 'completed' || currentShift?.status === 'approved';
+  const isInside = distanceToShop !== null ? distanceToShop <= shopSettings.radius : true;
+  const activeCheckInEvt = activeShift?.events.find((e) => e.event === 'check_in') ?? null;
+  const isCheckedInActive = Boolean(activeShift && activeShift.status === 'in_progress');
 
-  return (
-    <div className="mx-auto max-w-md space-y-5">
-      <section className="rounded-[32px] border bg-card p-6 text-center shadow-md">
-        <div className="mx-auto grid size-16 place-items-center rounded-3xl bg-secondary text-primary shadow-xs">
-          <LocateFixed className="size-8" />
+  const renderCompletedShiftCard = (doneShift: DbAttendanceDashboardShift) => {
+    const evIn = doneShift.events.find((e) => e.event === 'check_in') ?? null;
+    const evOut = doneShift.events.find((e) => e.event === 'check_out') ?? null;
+    const extraMins = evOut
+      ? Math.max(
+          0,
+          Math.floor(
+            (new Date(evOut.occurred_at).getTime() - new Date(doneShift.ends_at).getTime()) /
+              60000,
+          ),
+        )
+      : 0;
+    const otReq = doneShift.overtimeRequest;
+    const submittingOt = submittingOtShiftId === doneShift.id;
+
+    return (
+      <div
+        key={doneShift.id}
+        className="rounded-2xl border border-emerald-200 bg-emerald-50/90 p-4 text-left text-emerald-950 space-y-2.5"
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-800">
+              Đã hoàn thành ca hôm nay
+            </p>
+            <p className="mt-1 text-base font-bold text-foreground">
+              {formatShiftSlotVn(doneShift.starts_at, doneShift.ends_at)}
+            </p>
+            {doneShift.note && (
+              <p className="mt-0.5 text-xs text-muted-foreground">{doneShift.note}</p>
+            )}
+          </div>
+          <CheckCircle2 className="size-5 shrink-0 text-emerald-600 mt-0.5" />
         </div>
 
-        <p className="mt-5 eyebrow">Ca làm việc hiện tại</p>
-        <h2 className="mt-1 text-3xl font-bold tracking-tight">
-          {currentShiftLabel}
-        </h2>
-        <p className="mt-2 text-xs text-muted-foreground flex items-center justify-center gap-1">
+        <div className="rounded-xl border border-emerald-200/80 bg-white/90 p-3 text-xs space-y-1">
+          <p className="font-semibold text-emerald-900">
+            Giờ vào:{' '}
+            {evIn
+              ? `${formatPunchTime(evIn.occurred_at)} · ${formatVnShortDate(evIn.occurred_at)}${
+                  typeof evIn.distance_meters === 'number'
+                    ? ` (cách tiệm ${Math.round(evIn.distance_meters)}m)`
+                    : ''
+                }`
+              : '—'}
+          </p>
+          <p className="font-semibold text-emerald-900">
+            Giờ ra:{' '}
+            {evOut
+              ? `${formatPunchTime(evOut.occurred_at)} · ${formatVnShortDate(evOut.occurred_at)}${
+                  typeof evOut.distance_meters === 'number'
+                    ? ` (cách tiệm ${Math.round(evOut.distance_meters)}m)`
+                    : ''
+                }`
+              : '—'}
+          </p>
+          <p className="text-[11px] text-emerald-700 pt-0.5">
+            Giờ chấm gốc đã lưu trên máy chủ và giữ nguyên.
+          </p>
+        </div>
+
+        {extraMins > 0 && (
+          <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-amber-950 space-y-2">
+            <p className="text-xs font-semibold leading-relaxed">
+              {formatExtraAfterShiftWarning(extraMins)}
+            </p>
+            {otReq ? (
+              <div className="rounded-lg border border-amber-300/70 bg-white/80 p-2.5 text-xs">
+                <p className="font-bold text-amber-900">
+                  {otReq.status === 'approved'
+                    ? `Đã duyệt tăng ca: ${otReq.approved_minutes ?? otReq.requested_minutes} phút`
+                    : otReq.status === 'rejected'
+                      ? `Yêu cầu tăng ca (${otReq.requested_minutes} phút) không được duyệt`
+                      : `Đã gửi yêu cầu tăng ca ${otReq.requested_minutes} phút — Chờ quản lý duyệt (chưa tính vào lương)`}
+                </p>
+                {otReq.reason && <p className="mt-1 text-muted-foreground">Lý do: {otReq.reason}</p>}
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <input
+                  type="text"
+                  value={otReasonByShift[doneShift.id] || ''}
+                  onChange={(e) =>
+                    setOtReasonByShift((prev) => ({
+                      ...prev,
+                      [doneShift.id]: e.target.value,
+                    }))
+                  }
+                  placeholder="Lý do làm thêm / người yêu cầu ở lại (tuỳ chọn)..."
+                  className="h-9 w-full rounded-xl border border-amber-300 bg-white px-3 text-xs outline-none focus:border-primary"
+                />
+                <button
+                  type="button"
+                  disabled={submittingOt}
+                  onClick={() => void handleSubmitOvertime(doneShift.id, extraMins)}
+                  className="w-full rounded-xl bg-amber-600 px-3 py-2 text-xs font-bold text-white hover:bg-amber-700 transition disabled:opacity-60"
+                >
+                  {submittingOt
+                    ? 'Đang gửi yêu cầu...'
+                    : `Gửi yêu cầu tăng ca (${extraMins} phút)`}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div className="mx-auto max-w-md space-y-4">
+      <section className="rounded-[32px] border bg-card p-6 text-center shadow-md">
+        <div className="mx-auto grid size-14 place-items-center rounded-2xl bg-secondary text-primary shadow-xs">
+          <LocateFixed className="size-7" />
+        </div>
+
+        <p className="mt-4 eyebrow">Chấm công GPS tại tiệm</p>
+        <p className="mt-1 text-xs text-muted-foreground flex items-center justify-center gap-1">
           <Building2 className="size-3.5" />
           {shopSettings.storeName} · Bán kính {shopSettings.radius}m
         </p>
 
-        <div className="my-5 rounded-2xl border bg-muted/40 p-4 text-left">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-muted-foreground">
-              Khoảng cách tới shop:
-            </span>
-            <span
-              className={`text-xs font-bold ${
-                distanceToShop === null
-                  ? 'text-muted-foreground'
-                  : isInside
-                    ? 'text-emerald-700'
-                    : 'text-amber-600'
-              }`}
-            >
-              {distanceToShop === null
-                ? 'Sẵn sàng lấy GPS'
-                : `${distanceToShop}m (${isInside ? 'Trong vùng shop' : 'Ngoài vùng'})`}
-            </span>
+        {lastPunchNotice && (
+          <div className="mt-4 rounded-2xl border border-emerald-200 bg-emerald-50 p-3 text-xs font-bold text-emerald-900">
+            {lastPunchNotice}
           </div>
+        )}
 
-          {gpsError && (
-            <p className="mt-3 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs font-semibold text-rose-700">
-              {gpsError}
+        {activeShift ? (
+          <>
+            <p className="mt-4 text-[11px] font-bold uppercase tracking-wider text-primary">
+              {isCheckedInActive ? 'Ca đang làm (đã Check-in)' : 'Ca đang mở chấm công'}
             </p>
-          )}
-          {userCoords && (
-            <p className="mt-2 text-[11px] font-mono text-muted-foreground">
-              GPS: {userCoords.lat.toFixed(5)}, {userCoords.lng.toFixed(5)} (±
-              {userCoords.accuracy}m)
-            </p>
-          )}
-        </div>
+            <h2 className="mt-1 text-2xl font-bold tracking-tight">
+              {formatShiftSlotVn(activeShift.starts_at, activeShift.ends_at)}
+            </h2>
+            {activeShift.note && (
+              <p className="mt-1 text-xs text-muted-foreground">{activeShift.note}</p>
+            )}
 
-        {checkedIn ? (
-          <div className="space-y-4">
-            <div className="rounded-2xl bg-emerald-50 border border-emerald-200 p-4 text-emerald-800">
-              <CheckCircle2 className="mx-auto size-6 text-emerald-600" />
-              <p className="mt-2 font-bold text-sm">
-                Đã Check-in (máy chủ xác nhận lúc {checkInTime})
-              </p>
-              <p className="mt-1 text-xs text-emerald-700">
-                Giờ chấm gốc được giữ nguyên · Vui lòng check-out khi tan ca
-              </p>
+            <div className="my-5 rounded-2xl border bg-muted/40 p-4 text-left">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-muted-foreground">
+                  Khoảng cách tới shop:
+                </span>
+                <span
+                  className={`text-xs font-bold ${
+                    distanceToShop === null
+                      ? 'text-muted-foreground'
+                      : isInside
+                        ? 'text-emerald-700'
+                        : 'text-amber-600'
+                  }`}
+                >
+                  {distanceToShop === null
+                    ? 'Sẵn sàng lấy GPS'
+                    : `${distanceToShop}m (${isInside ? 'Trong vùng shop' : 'Ngoài vùng'})`}
+                </span>
+              </div>
+
+              {gpsError && (
+                <p className="mt-3 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs font-semibold text-rose-700">
+                  {gpsError}
+                </p>
+              )}
+              {userCoords && (
+                <p className="mt-2 text-[11px] font-mono text-muted-foreground">
+                  GPS: {userCoords.lat.toFixed(5)}, {userCoords.lng.toFixed(5)} (±
+                  {userCoords.accuracy}m)
+                </p>
+              )}
             </div>
 
-            <button
-              type="button"
-              onClick={() => handleFetchGpsAndPunch('check_out')}
-              disabled={locating || !currentShift || shiftCompleted}
-              className="w-full rounded-2xl border border-rose-200 bg-rose-50 px-5 py-4 text-sm font-bold text-rose-700 hover:bg-rose-100 transition disabled:opacity-50"
-            >
-              {locating ? 'Đang gửi lên máy chủ...' : 'Check-out kết thúc ca'}
-            </button>
+            {isCheckedInActive ? (
+              <div className="space-y-4">
+                <div className="rounded-2xl bg-emerald-50 border border-emerald-200 p-4 text-emerald-800">
+                  <CheckCircle2 className="mx-auto size-6 text-emerald-600" />
+                  <p className="mt-2 font-bold text-sm">
+                    Đã Check-in (máy chủ xác nhận lúc{' '}
+                    {activeCheckInEvt ? formatPunchTime(activeCheckInEvt.occurred_at) : '--:--'})
+                  </p>
+                  <p className="mt-1 text-xs text-emerald-700">
+                    Giờ chấm gốc được giữ nguyên · Vui lòng check-out khi tan ca
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => handleFetchGpsAndPunch('check_out')}
+                  disabled={locating}
+                  className="w-full rounded-2xl border border-rose-200 bg-rose-50 px-5 py-4 text-sm font-bold text-rose-700 hover:bg-rose-100 transition disabled:opacity-50"
+                >
+                  {locating ? 'Đang gửi lên máy chủ...' : 'Check-out kết thúc ca'}
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => handleFetchGpsAndPunch('check_in')}
+                disabled={locating}
+                className="w-full rounded-2xl bg-primary px-5 py-5 text-base font-bold text-primary-foreground shadow-lg shadow-emerald-950/15 hover:opacity-95 transition disabled:opacity-60"
+              >
+                {locating ? 'Đang xác minh GPS & chờ máy chủ...' : 'Bấm Check-in bằng GPS'}
+              </button>
+            )}
+          </>
+        ) : completedTodayShifts.length > 0 ? (
+          <div className="mt-4 space-y-3">
+            {completedTodayShifts.map(renderCompletedShiftCard)}
           </div>
         ) : (
-          <div className="space-y-3">
-            {shiftCompleted && (
-              <div className="rounded-2xl bg-emerald-50 border border-emerald-200 p-4 text-emerald-800">
-                <CheckCircle2 className="mx-auto size-6 text-emerald-600" />
-                <p className="mt-2 font-bold text-sm">
-                  Đã hoàn tất ca · Vào {checkInTime || '--:--'} — Ra {checkOutTime || '--:--'}
-                </p>
-                <p className="mt-1 text-xs text-emerald-700">
-                  Giờ chấm gốc được máy chủ xác nhận và giữ nguyên
-                </p>
-              </div>
-            )}
-            {shiftCompleted && extraAfterShiftMinutes > 0 && (
-              <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-left text-amber-950 space-y-3">
-                <p className="text-xs font-semibold leading-relaxed">
-                  {formatExtraAfterShiftWarning(extraAfterShiftMinutes)}
-                </p>
-                {shiftOtRequest ? (
-                  <div className="rounded-xl border border-amber-300/70 bg-white/80 p-3 text-xs">
-                    <p className="font-bold text-amber-900">
-                      {shiftOtRequest.status === 'approved'
-                        ? `Đã duyệt tăng ca: ${shiftOtRequest.approved_minutes ?? shiftOtRequest.requested_minutes} phút`
-                        : shiftOtRequest.status === 'rejected'
-                          ? `Yêu cầu tăng ca (${shiftOtRequest.requested_minutes} phút) không được duyệt`
-                          : `Đã gửi yêu cầu tăng ca ${shiftOtRequest.requested_minutes} phút — Chờ quản lý duyệt (chưa tính vào lương)`}
-                    </p>
-                    {shiftOtRequest.reason && (
-                      <p className="mt-1 text-muted-foreground">Lý do: {shiftOtRequest.reason}</p>
-                    )}
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    <input
-                      type="text"
-                      value={otReason}
-                      onChange={(e) => setOtReason(e.target.value)}
-                      placeholder="Lý do làm thêm / người yêu cầu ở lại (tuỳ chọn)..."
-                      className="h-9 w-full rounded-xl border border-amber-300 bg-white px-3 text-xs outline-none focus:border-primary"
-                    />
-                    <button
-                      type="button"
-                      disabled={submittingOt}
-                      onClick={() => void handleSubmitOvertime(extraAfterShiftMinutes)}
-                      className="w-full rounded-xl bg-amber-600 px-3 py-2.5 text-xs font-bold text-white hover:bg-amber-700 transition disabled:opacity-60"
-                    >
-                      {submittingOt
-                        ? 'Đang gửi yêu cầu...'
-                        : `Gửi yêu cầu tăng ca (${extraAfterShiftMinutes} phút)`}
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-            <button
-              type="button"
-              onClick={() => handleFetchGpsAndPunch('check_in')}
-              disabled={locating || !currentShift || shiftCompleted}
-              className="w-full rounded-2xl bg-primary px-5 py-5 text-base font-bold text-primary-foreground shadow-lg shadow-emerald-950/15 hover:opacity-95 transition disabled:opacity-60"
-            >
-              {shiftCompleted
-                ? 'Ca hiện tại đã hoàn tất'
-                : locating
-                  ? 'Đang xác minh GPS & chờ máy chủ...'
-                  : currentShift
-                    ? 'Bấm Check-in bằng GPS'
-                    : 'Chưa có ca để check-in'}
-            </button>
+          <div className="mt-5 rounded-2xl border bg-muted/40 p-4 text-left">
+            <p className="text-sm font-bold text-foreground">Hôm nay không có ca làm việc</p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {nextShift
+                ? 'Chưa đến giờ mở chấm công. Xem lịch ca tiếp theo ở thẻ bên dưới.'
+                : 'Hiện chưa có ca nào được xếp trong lịch làm.'}
+            </p>
           </div>
         )}
 
@@ -4016,6 +4123,31 @@ function CheckinTab({
           Chỉ báo thành công khi máy chủ xác nhận · Idempotency Key chống trùng
         </p>
       </section>
+
+      {activeShift && completedTodayShifts.length > 0 && (
+        <section className="rounded-[28px] border bg-card p-4 shadow-xs space-y-3">
+          {completedTodayShifts.map(renderCompletedShiftCard)}
+        </section>
+      )}
+
+      {nextShift && (
+        <section className="rounded-[28px] border bg-muted/30 p-5 shadow-xs text-left">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+            Ca tiếp theo
+          </p>
+          <p className="mt-1 text-base font-bold text-foreground">
+            {formatShiftSlotVn(nextShift.starts_at, nextShift.ends_at)}
+          </p>
+          {nextShift.note && (
+            <p className="mt-0.5 text-xs text-muted-foreground">{nextShift.note}</p>
+          )}
+          <p className="mt-2 text-xs text-muted-foreground">
+            Chưa đến giờ chấm công · Mở chấm từ{' '}
+            {formatPunchTime(nextShift.punchOpensAt).slice(0, 5)} ngày{' '}
+            {formatVnShortDate(nextShift.punchOpensAt)}.
+          </p>
+        </section>
+      )}
 
       {myExceptions.length > 0 && (
         <section className="rounded-[28px] border bg-card p-5 shadow-xs">

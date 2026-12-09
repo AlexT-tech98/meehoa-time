@@ -8,7 +8,10 @@ import {
   formatExtraAfterShiftWarning,
   formatMultiplierVi,
   isDuplicatePunch,
+  isShiftPunchableNow,
+  selectAttendanceDashboard,
   splitShiftByVnDate,
+  vnDateKey,
   type PayrollPeriodSnapshot,
 } from '../lib/time-engine';
 
@@ -417,6 +420,183 @@ describe('MEEHOA TIME V1 - Comprehensive Time Engine Suite', () => {
       expect(exactMidnightEnd).toEqual([
         { workDate: '2026-12-10', dateLabel: '10/12', minutes: 240 },
       ]);
+    });
+  });
+
+  describe('Attendance Dashboard Shift Selection (Post-Checkout, Same-Day, Overnight)', () => {
+    it('25. Completed shift today + tomorrow shift keeps completed card & separates read-only nextShift', () => {
+      const sToday = {
+        id: 'shift-today',
+        starts_at: '2026-12-09T09:00:00+07:00',
+        ends_at: '2026-12-09T12:54:00+07:00',
+        status: 'completed',
+      };
+      const sTomorrow = {
+        id: 'shift-tomorrow',
+        starts_at: '2026-12-10T09:00:00+07:00',
+        ends_at: '2026-12-10T17:00:00+07:00',
+        status: 'scheduled',
+      };
+      const events = new Map([
+        [
+          'shift-today',
+          [
+            { event: 'check_in' as const, occurred_at: '2026-12-09T12:54:07+07:00' },
+            { event: 'check_out' as const, occurred_at: '2026-12-09T12:54:13+07:00' },
+          ],
+        ],
+      ]);
+
+      const dash = selectAttendanceDashboard(
+        [sToday, sTomorrow],
+        events,
+        Date.parse('2026-12-09T12:55:00+07:00'),
+      );
+      expect(dash.todayVn).toBe('2026-12-09');
+      expect(dash.activeShift).toBeNull();
+      expect(dash.completedTodayShifts.map((s) => s.id)).toEqual(['shift-today']);
+      expect(dash.completedTodayShifts[0].events).toHaveLength(2);
+      expect(dash.nextShift?.id).toBe('shift-tomorrow');
+      expect(dash.nextShift?.punchOpensAt).toBe(
+        new Date('2026-12-10T07:00:00+07:00').toISOString(),
+      );
+      expect(isShiftPunchableNow(dash.nextShift, Date.parse('2026-12-09T12:55:00+07:00'))).toBe(false);
+    });
+
+    it('26. No shift today + tomorrow shift returns empty completedTodayShifts and read-only nextShift', () => {
+      const sTomorrow = {
+        id: 'shift-tomorrow',
+        starts_at: '2026-12-10T09:00:00+07:00',
+        ends_at: '2026-12-10T17:00:00+07:00',
+        status: 'scheduled',
+      };
+      const dash = selectAttendanceDashboard(
+        [sTomorrow],
+        new Map(),
+        Date.parse('2026-12-09T14:00:00+07:00'),
+      );
+      expect(dash.activeShift).toBeNull();
+      expect(dash.completedTodayShifts).toEqual([]);
+      expect(dash.nextShift?.id).toBe('shift-tomorrow');
+
+      const emptyDash = selectAttendanceDashboard(
+        [],
+        new Map(),
+        Date.parse('2026-12-09T14:00:00+07:00'),
+      );
+      expect(emptyDash.activeShift).toBeNull();
+      expect(emptyDash.completedTodayShifts).toEqual([]);
+      expect(emptyDash.nextShift).toBeNull();
+    });
+
+    it('27. Multiple shifts same day: morning completed stays visible and 2nd shift opens within 2h', () => {
+      const morning = {
+        id: 'morning',
+        starts_at: '2026-12-09T08:00:00+07:00',
+        ends_at: '2026-12-09T12:00:00+07:00',
+        status: 'completed',
+      };
+      const evening = {
+        id: 'evening',
+        starts_at: '2026-12-09T17:00:00+07:00',
+        ends_at: '2026-12-09T21:00:00+07:00',
+        status: 'scheduled',
+      };
+      const events = new Map([
+        [
+          'morning',
+          [
+            { event: 'check_in' as const, occurred_at: '2026-12-09T08:00:00+07:00' },
+            { event: 'check_out' as const, occurred_at: '2026-12-09T12:00:00+07:00' },
+          ],
+        ],
+      ]);
+
+      // 13:00 -> >2h before evening, so evening stays in read-only nextShift
+      const midday = selectAttendanceDashboard(
+        [morning, evening],
+        events,
+        Date.parse('2026-12-09T13:00:00+07:00'),
+      );
+      expect(midday.activeShift).toBeNull();
+      expect(midday.completedTodayShifts.map((s) => s.id)).toEqual(['morning']);
+      expect(midday.nextShift?.id).toBe('evening');
+
+      // 15:30 -> within 2h of evening, so evening becomes activeShift while morning remains completedTodayShifts
+      const preEvening = selectAttendanceDashboard(
+        [morning, evening],
+        events,
+        Date.parse('2026-12-09T15:30:00+07:00'),
+      );
+      expect(preEvening.activeShift?.id).toBe('evening');
+      expect(preEvening.completedTodayShifts.map((s) => s.id)).toEqual(['morning']);
+      expect(preEvening.nextShift).toBeNull();
+    });
+
+    it('28. Overnight shift stays active past midnight, stays visible after checkout, and 00:00 prev shift does not spill', () => {
+      expect(vnDateKey('2026-12-09T23:59:59+07:00')).toBe('2026-12-09');
+
+      const exactMidnightEndedPrev = {
+        id: 'prev-midnight',
+        starts_at: '2026-12-08T18:00:00+07:00',
+        ends_at: '2026-12-09T00:00:00+07:00',
+        status: 'completed',
+      };
+      const overnightInProgress = {
+        id: 'overnight',
+        starts_at: '2026-12-09T22:00:00+07:00',
+        ends_at: '2026-12-10T02:00:00+07:00',
+        status: 'in_progress',
+      };
+      const events = new Map([
+        [
+          'prev-midnight',
+          [
+            { event: 'check_in' as const, occurred_at: '2026-12-08T18:00:00+07:00' },
+            { event: 'check_out' as const, occurred_at: '2026-12-08T23:59:30+07:00' },
+          ],
+        ],
+        [
+          'overnight',
+          [{ event: 'check_in' as const, occurred_at: '2026-12-09T22:01:00+07:00' }],
+        ],
+      ]);
+
+      // On 09/12 morning, prev-midnight does NOT spill into completedTodayShifts
+      const morning09 = selectAttendanceDashboard(
+        [exactMidnightEndedPrev, overnightInProgress],
+        events,
+        Date.parse('2026-12-09T09:00:00+07:00'),
+      );
+      expect(morning09.completedTodayShifts).toEqual([]);
+      expect(morning09.activeShift?.id).toBe('overnight');
+
+      // On 10/12 01:00, overnight is still in_progress -> activeShift
+      const active10 = selectAttendanceDashboard(
+        [overnightInProgress],
+        events,
+        Date.parse('2026-12-10T01:00:00+07:00'),
+      );
+      expect(active10.activeShift?.id).toBe('overnight');
+
+      // After checkout on 10/12 02:00, overnight moves to completedTodayShifts
+      const completedOvernight = { ...overnightInProgress, status: 'completed' };
+      const completedEvents = new Map([
+        [
+          'overnight',
+          [
+            { event: 'check_in' as const, occurred_at: '2026-12-09T22:01:00+07:00' },
+            { event: 'check_out' as const, occurred_at: '2026-12-10T02:00:00+07:00' },
+          ],
+        ],
+      ]);
+      const afterCheckout10 = selectAttendanceDashboard(
+        [completedOvernight],
+        completedEvents,
+        Date.parse('2026-12-10T03:00:00+07:00'),
+      );
+      expect(afterCheckout10.activeShift).toBeNull();
+      expect(afterCheckout10.completedTodayShifts.map((s) => s.id)).toEqual(['overnight']);
     });
   });
 });
