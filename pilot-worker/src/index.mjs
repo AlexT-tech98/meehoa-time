@@ -1,3 +1,5 @@
+import { selectAttendanceView } from './attendance-view.mjs';
+
 const COOKIE_NAME = 'meehoa_pilot_sid';
 const SESSION_TTL_SECONDS = 12 * 3600;
 const RATE_WINDOW_SECONDS = 15 * 60;
@@ -205,24 +207,6 @@ async function getAuthenticatedEmployee(req, env) {
   };
 }
 
-function selectActiveOrUpcomingShift(shifts, nowMs) {
-  const active = shifts.find((s) => {
-    if (s.status !== 'in_progress') return false;
-    return nowMs <= new Date(s.ends_at).getTime() + 6 * 3600 * 1000;
-  });
-  if (active) return active;
-
-  const punchable = shifts.find((s) => {
-    if (s.status === 'completed') return false;
-    const startMs = new Date(s.starts_at).getTime();
-    const endMs = new Date(s.ends_at).getTime();
-    return nowMs >= startMs - 2 * 3600 * 1000 && nowMs <= endMs + 6 * 3600 * 1000;
-  });
-  if (punchable) return punchable;
-
-  return shifts.find((s) => s.status === 'scheduled' && new Date(s.ends_at).getTime() >= nowMs) || null;
-}
-
 async function handleLogin(req, env) {
   if (!requireSameOriginJson(req)) {
     return jsonResponse({ error: 'INVALID_REQUEST' }, 400);
@@ -414,25 +398,34 @@ async function handleCurrentAttendance(auth, env) {
     .bind(auth.user.id)
     .all();
 
-  const shift = selectActiveOrUpcomingShift(shifts || [], Date.now());
-  let events = [];
-  if (shift) {
-    const res = await env.DB.prepare(
-      `SELECT id, event, occurred_at, distance_meters, accuracy_meters
-       FROM pilot_attendance_events
-       WHERE shift_id = ? AND employee_id = ?
-       ORDER BY occurred_at ASC`,
-    )
-      .bind(shift.id, auth.user.id)
-      .all();
-    events = (res.results || []).map((ev) => ({
+  const { results: allEvents } = await env.DB.prepare(
+    `SELECT id, shift_id, event, occurred_at, distance_meters, accuracy_meters
+     FROM pilot_attendance_events
+     WHERE employee_id = ?
+     ORDER BY occurred_at ASC`,
+  )
+    .bind(auth.user.id)
+    .all();
+
+  const eventsByShift = new Map();
+  for (const ev of allEvents || []) {
+    if (!eventsByShift.has(ev.shift_id)) eventsByShift.set(ev.shift_id, []);
+    eventsByShift.get(ev.shift_id).push({
       id: ev.id,
       event: ev.event,
       occurredAt: ev.occurred_at,
       distanceMeters: Math.round(Number(ev.distance_meters || 0)),
       accuracyMeters: Math.round(Number(ev.accuracy_meters || 0)),
-    }));
+    });
   }
+
+  const timeZone = config?.timezone || 'Asia/Ho_Chi_Minh';
+  const view = selectAttendanceView(shifts || [], eventsByShift, Date.now(), timeZone);
+  const primaryShift =
+    view.activeShift ||
+    (view.completedTodayShifts.length > 0
+      ? view.completedTodayShifts[view.completedTodayShifts.length - 1]
+      : null);
 
   return jsonResponse({
     user: auth.user,
@@ -441,10 +434,14 @@ async function handleCurrentAttendance(auth, env) {
       radiusMeters: Number(config?.radius_meters || 120),
       maxAccuracyMeters: Number(config?.max_accuracy_meters || 150),
       graceMinutes: Number(config?.grace_minutes || 5),
-      timezone: config?.timezone || 'Asia/Ho_Chi_Minh',
+      timezone: timeZone,
     },
-    shift,
-    events,
+    todayVn: view.todayVn,
+    activeShift: view.activeShift,
+    completedTodayShifts: view.completedTodayShifts,
+    nextShift: view.nextShift,
+    shift: primaryShift,
+    events: primaryShift?.events || [],
   });
 }
 
@@ -944,6 +941,21 @@ function renderHtmlApp() {
         });
       }
 
+      function fmtTimeSecVn(iso) {
+        if (!iso) return '--:--:--';
+        return new Date(iso).toLocaleTimeString('vi-VN', {
+          timeZone: 'Asia/Ho_Chi_Minh',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: false,
+        });
+      }
+
+      function fmtVnDateKeyClient(isoOrMs) {
+        return new Date(isoOrMs).toLocaleDateString('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' });
+      }
+
       function fmtDateVn(iso) {
         if (!iso) return '';
         return new Date(iso).toLocaleDateString('vi-VN', {
@@ -953,6 +965,133 @@ function renderHtmlApp() {
           month: '2-digit',
           year: 'numeric',
         });
+      }
+
+      function fmtShortDayMonthVn(iso) {
+        if (!iso) return '';
+        return new Date(iso).toLocaleDateString('vi-VN', {
+          timeZone: 'Asia/Ho_Chi_Minh',
+          day: '2-digit',
+          month: '2-digit',
+          year: 'numeric',
+        });
+      }
+
+      function fmtShiftHeader(s) {
+        const startDay = fmtVnDateKeyClient(s.starts_at);
+        const endMinusOneDay = fmtVnDateKeyClient(new Date(s.ends_at).getTime() - 1);
+        const overnightTag = startDay !== endMinusOneDay ? ' (+1 ngày)' : '';
+        return fmtDateVn(s.starts_at) + ' · ' + fmtTimeVn(s.starts_at) + ' → ' + fmtTimeVn(s.ends_at) + overnightTag;
+      }
+
+      function buildCompletedShiftBox(s, headingText) {
+        const box = document.createElement('div');
+        box.className = 'shift-item';
+        box.style.background = '#f4fbf6';
+        box.style.borderColor = '#bbf7d0';
+
+        if (headingText) {
+          const eyebrow = document.createElement('div');
+          eyebrow.className = 'eyebrow';
+          eyebrow.style.marginBottom = '6px';
+          eyebrow.textContent = headingText;
+          box.appendChild(eyebrow);
+        }
+
+        const title = document.createElement('div');
+        title.style.fontWeight = '800';
+        title.style.fontSize = '15px';
+        title.textContent = fmtShiftHeader(s);
+        box.appendChild(title);
+
+        if (s.note) {
+          const noteEl = document.createElement('div');
+          noteEl.className = 'muted';
+          noteEl.style.marginTop = '4px';
+          noteEl.textContent = s.note;
+          box.appendChild(noteEl);
+        }
+
+        const stEl = document.createElement('div');
+        stEl.style.marginTop = '8px';
+        const pill = document.createElement('span');
+        pill.className = 'pill';
+        pill.textContent = 'Đã hoàn thành Check-in & Check-out';
+        stEl.appendChild(pill);
+        box.appendChild(stEl);
+
+        const evIn = (s.events || []).find((e) => e.event === 'check_in');
+        const evOut = (s.events || []).find((e) => e.event === 'check_out');
+        const punchBox = document.createElement('div');
+        punchBox.className = 'banner banner-ok';
+        punchBox.style.background = '#ffffff';
+
+        const lineIn = document.createElement('div');
+        lineIn.innerHTML = '';
+        lineIn.textContent =
+          'Giờ vào: ' +
+          (evIn
+            ? fmtTimeSecVn(evIn.occurredAt) + ' · ' + fmtShortDayMonthVn(evIn.occurredAt) + ' (cách tiệm ' + evIn.distanceMeters + 'm)'
+            : '--:--:--');
+        punchBox.appendChild(lineIn);
+
+        const lineOut = document.createElement('div');
+        lineOut.style.marginTop = '4px';
+        lineOut.textContent =
+          'Giờ ra: ' +
+          (evOut
+            ? fmtTimeSecVn(evOut.occurredAt) + ' · ' + fmtShortDayMonthVn(evOut.occurredAt) + ' (cách tiệm ' + evOut.distanceMeters + 'm)'
+            : '--:--:--');
+        punchBox.appendChild(lineOut);
+        box.appendChild(punchBox);
+
+        if (Number(s.extra_after_shift_minutes || 0) > 0) {
+          const warn = document.createElement('div');
+          warn.className = 'banner banner-warn';
+          warn.textContent = 'Ra sau giờ ca ' + s.extra_after_shift_minutes + ' phút (giữ nguyên giờ chấm gốc).';
+          box.appendChild(warn);
+        }
+
+        return box;
+      }
+
+      function buildNextShiftCard(nextShift) {
+        const box = document.createElement('div');
+        box.className = 'shift-item';
+        box.style.background = '#f7f9f7';
+        box.style.marginTop = '14px';
+
+        const hdr = document.createElement('div');
+        hdr.className = 'eyebrow';
+        hdr.style.color = '#5d6c61';
+        hdr.style.marginBottom = '6px';
+        hdr.textContent = 'Ca tiếp theo';
+        box.appendChild(hdr);
+
+        const title = document.createElement('div');
+        title.style.fontWeight = '700';
+        title.style.fontSize = '14px';
+        title.textContent = fmtShiftHeader(nextShift);
+        box.appendChild(title);
+
+        if (nextShift.note) {
+          const noteEl = document.createElement('div');
+          noteEl.className = 'muted';
+          noteEl.style.marginTop = '4px';
+          noteEl.textContent = nextShift.note;
+          box.appendChild(noteEl);
+        }
+
+        const hint = document.createElement('div');
+        hint.className = 'muted';
+        hint.style.marginTop = '8px';
+        hint.style.fontSize = '12px';
+        hint.textContent = nextShift.punchOpensAt
+          ? 'Chưa đến giờ chấm công · Mở chấm từ ' + fmtTimeVn(nextShift.punchOpensAt) + ' ngày ' + fmtShortDayMonthVn(nextShift.punchOpensAt)
+          : 'Chưa đến giờ chấm công.';
+        box.appendChild(hint);
+
+        return box;
       }
 
       function setView(view) {
@@ -991,70 +1130,54 @@ function renderHtmlApp() {
         container.textContent = '';
         if (!currentAttendance) return;
 
-        const { shop, shift, events } = currentAttendance;
+        const { shop, activeShift, completedTodayShifts, nextShift } = currentAttendance;
+        const completedList = completedTodayShifts || [];
         $('shop-title').textContent = shop.name + ' (Bán kính ' + shop.radiusMeters + 'm)';
 
-        if (!shift) {
-          const p = document.createElement('p');
-          p.className = 'muted';
-          p.textContent = 'Hiện chưa có ca nào mở để chấm công.';
-          container.appendChild(p);
-          return;
-        }
+        if (activeShift) {
+          const box = document.createElement('div');
+          box.className = 'shift-item';
 
-        const box = document.createElement('div');
-        box.className = 'shift-item';
+          const eyebrow = document.createElement('div');
+          eyebrow.className = 'eyebrow';
+          eyebrow.style.marginBottom = '6px';
+          eyebrow.textContent = activeShift.status === 'in_progress' ? 'Ca đang làm' : 'Ca đang mở chấm công';
+          box.appendChild(eyebrow);
 
-        const title = document.createElement('div');
-        title.style.fontWeight = '800';
-        title.style.fontSize = '15px';
-        title.textContent = fmtDateVn(shift.starts_at) + ' · ' + fmtTimeVn(shift.starts_at) + ' → ' + fmtTimeVn(shift.ends_at);
-        box.appendChild(title);
+          const title = document.createElement('div');
+          title.style.fontWeight = '800';
+          title.style.fontSize = '15px';
+          title.textContent = fmtShiftHeader(activeShift);
+          box.appendChild(title);
 
-        if (shift.note) {
-          const noteEl = document.createElement('div');
-          noteEl.className = 'muted';
-          noteEl.style.marginTop = '4px';
-          noteEl.textContent = shift.note;
-          box.appendChild(noteEl);
-        }
+          if (activeShift.note) {
+            const noteEl = document.createElement('div');
+            noteEl.className = 'muted';
+            noteEl.style.marginTop = '4px';
+            noteEl.textContent = activeShift.note;
+            box.appendChild(noteEl);
+          }
 
-        const statusMap = {
-          scheduled: 'Chưa chấm công',
-          in_progress: 'Đang làm ca (đã Check-in)',
-          completed: 'Đã hoàn thành Check-in & Check-out',
-        };
-        const stEl = document.createElement('div');
-        stEl.style.marginTop = '8px';
-        const pill = document.createElement('span');
-        pill.className = 'pill';
-        pill.textContent = statusMap[shift.status] || shift.status;
-        stEl.appendChild(pill);
-        box.appendChild(stEl);
+          const stEl = document.createElement('div');
+          stEl.style.marginTop = '8px';
+          const pill = document.createElement('span');
+          pill.className = 'pill';
+          pill.textContent = activeShift.status === 'in_progress' ? 'Đang làm ca (đã Check-in)' : 'Chưa chấm công';
+          stEl.appendChild(pill);
+          box.appendChild(stEl);
 
-        const evIn = (events || []).find((e) => e.event === 'check_in');
-        const evOut = (events || []).find((e) => e.event === 'check_out');
+          const evIn = (activeShift.events || []).find((e) => e.event === 'check_in');
+          if (evIn) {
+            const log = document.createElement('div');
+            log.className = 'banner banner-ok';
+            log.textContent =
+              'Giờ vào: ' + fmtTimeSecVn(evIn.occurredAt) + ' · ' + fmtShortDayMonthVn(evIn.occurredAt) + ' (cách tiệm ' + evIn.distanceMeters + 'm)';
+            box.appendChild(log);
+          }
 
-        if (evIn || evOut) {
-          const log = document.createElement('div');
-          log.className = 'banner banner-ok';
-          log.textContent =
-            (evIn ? 'Vào: ' + fmtVn(evIn.occurredAt) + ' (' + evIn.distanceMeters + 'm)  ' : '') +
-            (evOut ? '· Ra: ' + fmtVn(evOut.occurredAt) + ' (' + evOut.distanceMeters + 'm)' : '');
-          box.appendChild(log);
-        }
+          container.appendChild(box);
 
-        if (shift.status === 'completed' && Number(shift.extra_after_shift_minutes || 0) > 0) {
-          const warn = document.createElement('div');
-          warn.className = 'banner banner-warn';
-          warn.textContent = 'Ra sau giờ ca ' + shift.extra_after_shift_minutes + ' phút (giữ nguyên giờ chấm gốc).';
-          box.appendChild(warn);
-        }
-
-        container.appendChild(box);
-
-        if (shift.status !== 'completed') {
-          const nextEv = shift.status === 'in_progress' ? 'check_out' : 'check_in';
+          const nextEv = activeShift.status === 'in_progress' ? 'check_out' : 'check_in';
           const btn = document.createElement('button');
           btn.type = 'button';
           btn.className = 'btn-primary';
@@ -1064,8 +1187,37 @@ function renderHtmlApp() {
             : nextEv === 'check_in'
               ? 'Bấm Check-in bằng GPS'
               : 'Bấm Check-out bằng GPS';
-          btn.onclick = () => void submitPunch(shift.id, nextEv);
+          btn.onclick = () => void submitPunch(activeShift.id, nextEv);
           container.appendChild(btn);
+
+          for (const doneShift of completedList) {
+            container.appendChild(buildCompletedShiftBox(doneShift, 'Đã hoàn thành ca hôm nay'));
+          }
+        } else if (completedList.length > 0) {
+          for (const doneShift of completedList) {
+            container.appendChild(buildCompletedShiftBox(doneShift, 'Đã hoàn thành ca hôm nay'));
+          }
+        } else {
+          const emptyBox = document.createElement('div');
+          emptyBox.className = 'shift-item';
+          emptyBox.style.background = '#f7f9f7';
+          const title = document.createElement('div');
+          title.style.fontWeight = '700';
+          title.style.fontSize = '14px';
+          title.textContent = 'Hôm nay không có ca làm việc';
+          emptyBox.appendChild(title);
+          const sub = document.createElement('div');
+          sub.className = 'muted';
+          sub.style.marginTop = '4px';
+          sub.textContent = nextShift
+            ? 'Ca tiếp theo được hiển thị ở thẻ bên dưới.'
+            : 'Hiện chưa có ca nào được xếp.';
+          emptyBox.appendChild(sub);
+          container.appendChild(emptyBox);
+        }
+
+        if (nextShift) {
+          container.appendChild(buildNextShiftCard(nextShift));
         }
       }
 
