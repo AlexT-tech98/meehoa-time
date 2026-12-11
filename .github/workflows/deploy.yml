@@ -33,10 +33,14 @@ jobs:
         run: npm ci
 
       - name: Run unit tests
-        run: npm test
+        run: |
+          npm test
+          node --test pilot-worker/test/attendance-view.test.mjs
 
-      - name: Run lint
-        run: npm run lint
+      - name: Run lint & typecheck
+        run: |
+          npm run lint
+          npx tsc --noEmit
 
       - name: Verify Supabase config
         run: |
@@ -46,20 +50,28 @@ jobs:
           VITE_SUPABASE_URL: ${{ vars.SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ vars.SUPABASE_ANON_KEY }}
 
-      - name: Build static site
-        run: npm run build:static
+      # Official release standard is the Cloudflare employee-portal Worker (VITE_PORTAL_MODE=employee).
+      # Never build general/manager mode onto the public portal.
+      - name: Build & verify employee release bundle
+        run: |
+          npm run build:employee
+          npm run verify:employee-bundle
         env:
           VITE_SUPABASE_URL: ${{ vars.SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ vars.SUPABASE_ANON_KEY }}
 
-      - name: Upload Pages artifact
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+      - name: Add CNAME only for manual GitHub Pages fallback
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        run: echo chamcong.meehoasg.com > dist_static/CNAME
+
+      - name: Upload Pages artifact (manual fallback only)
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v3
         with:
           path: "./dist_static"
 
   deploy:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     needs: verify
     environment:
       name: github-pages
