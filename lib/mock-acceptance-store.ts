@@ -1,6 +1,8 @@
 import { formatActualPunchSummary } from './data-service';
 import { distanceMeters, selectAttendanceDashboard, splitShiftByVnDate } from './time-engine';
 import type {
+  ActivationLinkIssueResult,
+  ActiveActivationLinkItem,
   ApprovalItemData,
   DayMultiplierBreakdownEntry,
   DbAttendanceDashboard,
@@ -15,6 +17,10 @@ import type {
   DbSettings,
   DbShift,
   EmployeeExceptionItem,
+  GoogleIdentityHistoryItem,
+  GoogleLinkAdminState,
+  MockGoogleTestAccount,
+  PendingGoogleLinkItem,
   ProvisionStaffInput,
   ProvisionStaffResult,
   ReviewApprovalOptions,
@@ -89,6 +95,21 @@ export interface DbWageHistoryRow {
   created_at: string;
 }
 
+export interface MockActivationLinkRow {
+  id: string;
+  organization_id: string;
+  profile_id: string;
+  token: string;
+  status: 'active' | 'used' | 'cancelled' | 'expired';
+  expires_at: string;
+  created_by: string;
+  created_at: string;
+  used_at: string | null;
+  cancelled_at: string | null;
+  claimed_google_sub: string | null;
+  claimed_google_email: string | null;
+}
+
 export interface MockState {
   organizationId: string;
   timezone: string;
@@ -96,6 +117,9 @@ export interface MockState {
   settings: DbSettings;
   profiles: DbProfile[];
   passwords: Record<string, string>;
+  activationLinks: MockActivationLinkRow[];
+  googleLinkRequests: PendingGoogleLinkItem[];
+  googleIdentityHistories: GoogleIdentityHistoryItem[];
   shifts: DbShift[];
   attendanceEvents: DbAttendanceEvent[];
   attendanceExceptions: DbAttendanceExceptionRow[];
@@ -303,6 +327,10 @@ function createInitialMockState(referenceNowMs = Date.now()): MockState {
         monthly_salary: 15000000,
         effective_date: '2026-09-01',
         location_id: LOC_ID,
+        google_sub: null,
+        google_email: null,
+        google_linked_at: null,
+        approved_manager_email: 'owner.meehoa.mock@gmail.com',
       },
       {
         id: MOCK_EMP1_ID,
@@ -318,6 +346,10 @@ function createInitialMockState(referenceNowMs = Date.now()): MockState {
         monthly_salary: 0,
         effective_date: '2026-09-01',
         location_id: LOC_ID,
+        google_sub: 'mock-google-sub-nv01',
+        google_email: 'linh.nv01.mock@gmail.com',
+        google_linked_at: new Date(referenceNowMs - 24 * 3600 * 1000).toISOString(),
+        approved_manager_email: null,
       },
       {
         id: MOCK_EMP2_ID,
@@ -333,6 +365,10 @@ function createInitialMockState(referenceNowMs = Date.now()): MockState {
         monthly_salary: 7800000,
         effective_date: '2026-09-01',
         location_id: LOC_ID,
+        google_sub: null,
+        google_email: null,
+        google_linked_at: null,
+        approved_manager_email: null,
       },
     ],
     passwords: {
@@ -340,6 +376,66 @@ function createInitialMockState(referenceNowMs = Date.now()): MockState {
       NV01: '123456',
       NV02: '123456',
     },
+    activationLinks: [
+      {
+        id: 'mock-act-link-nv02',
+        organization_id: ORG_ID,
+        profile_id: MOCK_EMP2_ID,
+        token: 'mock-activate-nv02-valid',
+        status: 'active',
+        expires_at: new Date(referenceNowMs + 24 * 3600 * 1000).toISOString(),
+        created_by: MOCK_OWNER_ID,
+        created_at: new Date(referenceNowMs - 60 * 1000).toISOString(),
+        used_at: null,
+        cancelled_at: null,
+        claimed_google_sub: null,
+        claimed_google_email: null,
+      },
+      {
+        id: 'mock-act-link-expired',
+        organization_id: ORG_ID,
+        profile_id: MOCK_EMP2_ID,
+        token: 'mock-activate-expired',
+        status: 'active',
+        expires_at: new Date(referenceNowMs - 2 * 3600 * 1000).toISOString(),
+        created_by: MOCK_OWNER_ID,
+        created_at: new Date(referenceNowMs - 26 * 3600 * 1000).toISOString(),
+        used_at: null,
+        cancelled_at: null,
+        claimed_google_sub: null,
+        claimed_google_email: null,
+      },
+      {
+        id: 'mock-act-link-cancelled',
+        organization_id: ORG_ID,
+        profile_id: MOCK_EMP2_ID,
+        token: 'mock-activate-cancelled',
+        status: 'cancelled',
+        expires_at: new Date(referenceNowMs + 24 * 3600 * 1000).toISOString(),
+        created_by: MOCK_OWNER_ID,
+        created_at: new Date(referenceNowMs - 10 * 60 * 1000).toISOString(),
+        used_at: null,
+        cancelled_at: new Date(referenceNowMs - 5 * 60 * 1000).toISOString(),
+        claimed_google_sub: null,
+        claimed_google_email: null,
+      },
+    ],
+    googleLinkRequests: [],
+    googleIdentityHistories: [
+      {
+        id: 'mock-hist-nv01-approved',
+        organization_id: ORG_ID,
+        profile_id: MOCK_EMP1_ID,
+        action: 'link_approved',
+        old_google_sub: null,
+        new_google_sub: 'mock-google-sub-nv01',
+        old_google_email: null,
+        new_google_email: 'linh.nv01.mock@gmail.com',
+        actor_id: MOCK_OWNER_ID,
+        reason: 'Chủ tiệm xác nhận liên kết Google ban đầu (mẫu)',
+        created_at: new Date(referenceNowMs - 24 * 3600 * 1000).toISOString(),
+      },
+    ],
     shifts,
     attendanceEvents,
     attendanceExceptions: [
@@ -372,17 +468,21 @@ function createInitialMockState(referenceNowMs = Date.now()): MockState {
   };
 }
 
-const MOCK_STORAGE_KEY = 'meehoa_mock_acceptance_state_v1';
+const MOCK_STORAGE_KEY = 'meehoa_mock_acceptance_state_v2';
 
 function loadInitialMockState(): MockState {
+  const base = createInitialMockState();
   if (typeof window !== 'undefined' && window.sessionStorage) {
     try {
       const raw = window.sessionStorage.getItem(MOCK_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<MockState>;
         return {
-          ...createInitialMockState(),
+          ...base,
           ...parsed,
+          activationLinks: parsed.activationLinks ?? base.activationLinks,
+          googleLinkRequests: parsed.googleLinkRequests ?? [],
+          googleIdentityHistories: parsed.googleIdentityHistories ?? base.googleIdentityHistories,
           shiftSwapRequests: parsed.shiftSwapRequests ?? [],
           dayMultipliers: parsed.dayMultipliers ?? [],
           dayMultiplierHistories: parsed.dayMultiplierHistories ?? [],
@@ -392,7 +492,7 @@ function loadInitialMockState(): MockState {
       // ignore invalid stored state
     }
   }
-  return createInitialMockState();
+  return base;
 }
 
 function persistMockState(): void {
@@ -421,6 +521,8 @@ export function resetMockState(options?: { emptyOperational?: boolean; nowMs?: n
     state.payrollLines = [];
     state.dayMultipliers = [];
     state.dayMultiplierHistories = [];
+    state.googleLinkRequests = [];
+    state.googleIdentityHistories = [];
   }
   state.nowOverrideMs = options?.nowMs ?? null;
   persistMockState();
@@ -583,13 +685,25 @@ export function mockProvisionStaff(staff: ProvisionStaffInput): ProvisionStaffRe
   if (state.profiles.some((p) => (p.employee_code || '').toUpperCase() === code)) {
     throw new Error('EMPLOYEE_CODE_ALREADY_EXISTS');
   }
-  const temporaryPassword = staff.password?.trim() || 'Meehoa@Test123';
+  const usePasswordlessActivation =
+    staff.authMode === 'google_activation' ||
+    (!staff.password?.trim() && staff.authMode !== 'legacy_password');
+  const temporaryPassword = usePasswordlessActivation
+    ? ''
+    : staff.password?.trim() || 'Meehoa@Test123';
+  const approvedManagerEmail =
+    staff.role === 'admin' && staff.approvedManagerEmail?.trim()
+      ? staff.approvedManagerEmail.trim().toLowerCase()
+      : null;
+
   const profile: DbProfile = {
     id: uid('emp'),
     organization_id: state.organizationId,
     employee_code: code,
     full_name: staff.fullName.trim(),
-    email: `${code.toLowerCase()}@auth.meehoasg.com`,
+    email: usePasswordlessActivation
+      ? `unbound-${code.toLowerCase()}@auth.meehoasg.com`
+      : `${code.toLowerCase()}@auth.meehoasg.com`,
     phone: staff.phone || null,
     role: staff.role,
     active: true,
@@ -598,9 +712,15 @@ export function mockProvisionStaff(staff: ProvisionStaffInput): ProvisionStaffRe
     monthly_salary: staff.payrollType === 'monthly' ? Number(staff.monthlySalary || 0) : 0,
     effective_date: staff.effectiveDate || vnLocalIsoDate(nowMs()),
     location_id: state.location.id,
+    google_sub: null,
+    google_email: null,
+    google_linked_at: null,
+    approved_manager_email: approvedManagerEmail,
   };
   state.profiles.push(profile);
-  state.passwords[code] = temporaryPassword;
+  if (temporaryPassword) {
+    state.passwords[code] = temporaryPassword;
+  }
   return { profile, employeeCode: code, temporaryPassword };
 }
 
@@ -616,6 +736,453 @@ export function mockResetStaffPassword(employeeCode: string) {
   const temporaryPassword = 'Meehoa@Reset123';
   state.passwords[code] = temporaryPassword;
   return { employeeCode: code, temporaryPassword };
+}
+
+const MOCK_GOOGLE_DIRECTORY: MockGoogleTestAccount[] = [
+  {
+    id: 'mock-g-nv01',
+    label: 'Linh (NV01 · Đã liên kết)',
+    email: 'linh.nv01.mock@gmail.com',
+    sub: 'mock-google-sub-nv01',
+    description: 'Nhân viên đã được chủ tiệm duyệt sẵn',
+    portalHint: 'employee',
+  },
+  {
+    id: 'mock-g-nv02',
+    label: 'Huy (NV02 · Chờ kích hoạt)',
+    email: 'huy.nv02.mock@gmail.com',
+    sub: 'mock-google-sub-nv02',
+    description: 'Nhân viên chưa duyệt hoặc đang nhận link kích hoạt',
+    portalHint: 'employee',
+  },
+  {
+    id: 'mock-g-nv02-new',
+    label: 'Huy Gmail mới (Đổi Gmail)',
+    email: 'huy.moi.mock@gmail.com',
+    sub: 'mock-google-sub-nv02-new',
+    description: 'Dùng khi test gỡ Gmail cũ và liên kết Gmail mới',
+    portalHint: 'employee',
+  },
+  {
+    id: 'mock-g-stranger',
+    label: 'Người lạ (Chưa duyệt)',
+    email: 'nguoi.la.mock@gmail.com',
+    sub: 'mock-google-sub-stranger',
+    description: 'Gmail hợp lệ của Google nhưng không thuộc tiệm',
+    portalHint: 'employee',
+  },
+  {
+    id: 'mock-g-owner',
+    label: 'Chủ tiệm (QL01 · Access)',
+    email: 'owner.meehoa.mock@gmail.com',
+    sub: 'mock-google-sub-owner',
+    description: 'Chỉ được vào qua cổng quản lý có Cloudflare Access',
+    portalHint: 'manager',
+  },
+];
+
+function resolveMockGoogleIdentity(rawEmail: string): { sub: string; email: string; name: string } {
+  const email = rawEmail.trim().toLowerCase();
+  if (!email || !email.includes('@')) throw new Error('GOOGLE_VERIFICATION_FAILED');
+  const known = MOCK_GOOGLE_DIRECTORY.find((item) => item.email === email);
+  if (known) {
+    return { sub: known.sub, email: known.email, name: known.label };
+  }
+  return {
+    sub: `mock-google-sub-${email.replace(/[^a-z0-9]/g, '_')}`,
+    email,
+    name: email.split('@')[0] || 'Google User',
+  };
+}
+
+export function mockListGoogleTestAccounts(): MockGoogleTestAccount[] {
+  return [...MOCK_GOOGLE_DIRECTORY];
+}
+
+export function mockValidateActivationToken(token: string): { valid: boolean; reason?: string } {
+  const trimmed = token.trim();
+  const link = state.activationLinks.find((item) => item.token === trimmed);
+  if (!link || link.status !== 'active' || Date.parse(link.expires_at) <= nowMs()) {
+    return { valid: false, reason: 'ACTIVATION_LINK_INVALID_OR_EXPIRED' };
+  }
+  const target = state.profiles.find((p) => p.id === link.profile_id);
+  if (!target || !target.active) return { valid: false, reason: 'PROFILE_NOT_ACTIVE' };
+  if (target.role !== 'employee') return { valid: false, reason: 'ACTIVATION_LINK_EMPLOYEE_ONLY' };
+  return { valid: true };
+}
+
+export function mockClaimActivation(
+  token: string,
+  mockEmail: string,
+): { status: 'PENDING_OWNER_APPROVAL'; googleEmail: string } {
+  const trimmed = token.trim();
+  const link = state.activationLinks.find((item) => item.token === trimmed);
+  if (!link || link.status !== 'active' || Date.parse(link.expires_at) <= nowMs()) {
+    if (link && link.status === 'active' && Date.parse(link.expires_at) <= nowMs()) {
+      link.status = 'expired';
+    }
+    throw new Error('ACTIVATION_LINK_INVALID_OR_EXPIRED');
+  }
+
+  const profile = state.profiles.find((p) => p.id === link.profile_id);
+  if (!profile || !profile.active) throw new Error('PROFILE_NOT_ACTIVE');
+  if (profile.role !== 'employee') throw new Error('ACTIVATION_LINK_EMPLOYEE_ONLY');
+  if (profile.google_sub) throw new Error('PROFILE_ALREADY_LINKED_UNLINK_FIRST');
+
+  const identity = resolveMockGoogleIdentity(mockEmail);
+  if (state.profiles.some((p) => p.google_sub === identity.sub)) {
+    throw new Error('GOOGLE_IDENTITY_ALREADY_BOUND');
+  }
+  if (state.googleLinkRequests.some((r) => r.status === 'pending' && r.google_sub === identity.sub)) {
+    throw new Error('GOOGLE_IDENTITY_ALREADY_PENDING');
+  }
+  if (state.googleLinkRequests.some((r) => r.status === 'pending' && r.profile_id === profile.id)) {
+    throw new Error('PROFILE_ALREADY_HAS_PENDING_REQUEST');
+  }
+
+  const claimedAt = nowIso();
+  link.status = 'used';
+  link.used_at = claimedAt;
+  link.claimed_google_sub = identity.sub;
+  link.claimed_google_email = identity.email;
+
+  state.googleLinkRequests.unshift({
+    id: uid('glr'),
+    organization_id: state.organizationId,
+    profile_id: profile.id,
+    activation_link_id: link.id,
+    google_sub: identity.sub,
+    google_email: identity.email,
+    google_name: identity.name,
+    status: 'pending',
+    requested_at: claimedAt,
+    reviewed_by: null,
+    reviewed_at: null,
+    review_note: null,
+  });
+
+  state.googleIdentityHistories.unshift({
+    id: uid('gih'),
+    organization_id: state.organizationId,
+    profile_id: profile.id,
+    action: 'link_claimed',
+    old_google_sub: null,
+    new_google_sub: identity.sub,
+    old_google_email: null,
+    new_google_email: identity.email,
+    actor_id: profile.id,
+    reason: 'Nhân viên xác minh Google qua link kích hoạt 1 lần (chờ chủ tiệm duyệt)',
+    created_at: claimedAt,
+  });
+
+  return { status: 'PENDING_OWNER_APPROVAL', googleEmail: identity.email };
+}
+
+export function mockSignInGoogle(mockEmail: string, portal: 'employee' | 'manager') {
+  const identity = resolveMockGoogleIdentity(mockEmail);
+
+  if (portal === 'manager') {
+    const mgr = state.profiles.find(
+      (p) =>
+        p.active &&
+        isManagerRole(p.role) &&
+        (p.approved_manager_email || '').toLowerCase() === identity.email,
+    );
+    if (!mgr) throw new Error('MANAGER_PROFILE_NOT_APPROVED');
+    state.currentUserId = mgr.id;
+    const session = mockGetSession()!;
+    return { session, user: session.user };
+  }
+
+  const bySub = state.profiles.filter((p) => p.google_sub === identity.sub);
+  if (bySub.length > 1) throw new Error('DUPLICATE_GOOGLE_IDENTITY');
+  if (bySub.length === 0) {
+    const isManagerAllowlisted = state.profiles.some(
+      (p) =>
+        p.active &&
+        isManagerRole(p.role) &&
+        (p.approved_manager_email || '').toLowerCase() === identity.email,
+    );
+    if (isManagerAllowlisted) throw new Error('MANAGER_PORTAL_REQUIRED');
+    const pending = state.googleLinkRequests.find(
+      (r) => r.status === 'pending' && r.google_sub === identity.sub,
+    );
+    if (pending) throw new Error('GOOGLE_LINK_PENDING_APPROVAL');
+    throw new Error('GOOGLE_ACCOUNT_NOT_APPROVED');
+  }
+
+  const profile = bySub[0];
+  if (!profile.active) throw new Error('PROFILE_NOT_ACTIVE');
+  if (profile.role !== 'employee') throw new Error('MANAGER_PORTAL_REQUIRED');
+  profile.google_email = identity.email;
+  state.currentUserId = profile.id;
+  const session = mockGetSession()!;
+  return { session, user: session.user };
+}
+
+function closeMockActiveLinksAndPendingRequests(profileId: string, actorId: string): number {
+  let cancelled = 0;
+  const at = nowIso();
+  for (const link of state.activationLinks) {
+    if (link.profile_id === profileId && link.status === 'active') {
+      link.status = 'cancelled';
+      link.cancelled_at = at;
+      cancelled += 1;
+    }
+  }
+  for (const req of state.googleLinkRequests) {
+    if (req.profile_id === profileId && req.status === 'pending') {
+      req.status = 'cancelled';
+      req.reviewed_by = actorId;
+      req.reviewed_at = at;
+      req.review_note = 'Tự động đóng khi cấp lại hoặc thu hồi liên kết';
+    }
+  }
+  return cancelled;
+}
+
+export function mockFetchGoogleLinkAdminState(): GoogleLinkAdminState {
+  const actor = requireActor();
+  if (!isManagerRole(actor.role)) throw new Error('MANAGER_REQUIRED');
+  const cur = nowMs();
+  const activeLinks: ActiveActivationLinkItem[] = state.activationLinks
+    .filter((l) => l.status === 'active' && Date.parse(l.expires_at) > cur)
+    .map((l) => ({
+      id: l.id,
+      profile_id: l.profile_id,
+      status: l.status,
+      expires_at: l.expires_at,
+      created_at: l.created_at,
+    }));
+  return {
+    pendingRequests: state.googleLinkRequests.filter((r) => r.status === 'pending'),
+    activeLinks,
+    histories: [...state.googleIdentityHistories],
+  };
+}
+
+export function mockCreateActivationLink(
+  profileId: string,
+  expiresInHours = 24,
+): ActivationLinkIssueResult {
+  const actor = requireActor();
+  if (!isManagerRole(actor.role)) throw new Error('MANAGER_REQUIRED');
+  const target = state.profiles.find((p) => p.id === profileId);
+  if (!target) throw new Error('EMPLOYEE_NOT_FOUND');
+  if (!target.active) throw new Error('PROFILE_NOT_ACTIVE');
+  if (target.role !== 'employee') throw new Error('ACTIVATION_LINK_EMPLOYEE_ONLY');
+  if (target.google_sub) throw new Error('PROFILE_ALREADY_LINKED_UNLINK_FIRST');
+
+  closeMockActiveLinksAndPendingRequests(target.id, actor.id);
+  const clampedHours = Math.min(72, Math.max(1, Math.round(expiresInHours || 24)));
+  const expiresAt = new Date(nowMs() + clampedHours * 3600 * 1000).toISOString();
+  const rawToken = `mock-act-${(target.employee_code || 'nv').toLowerCase()}-${Date.now().toString(36)}`;
+  const linkId = uid('act');
+
+  state.activationLinks.unshift({
+    id: linkId,
+    organization_id: state.organizationId,
+    profile_id: target.id,
+    token: rawToken,
+    status: 'active',
+    expires_at: expiresAt,
+    created_by: actor.id,
+    created_at: nowIso(),
+    used_at: null,
+    cancelled_at: null,
+    claimed_google_sub: null,
+    claimed_google_email: null,
+  });
+
+  state.googleIdentityHistories.unshift({
+    id: uid('gih'),
+    organization_id: state.organizationId,
+    profile_id: target.id,
+    action: 'link_created',
+    old_google_sub: null,
+    new_google_sub: null,
+    old_google_email: null,
+    new_google_email: null,
+    actor_id: actor.id,
+    reason: `Tạo link kích hoạt hiệu lực ${clampedHours} giờ`,
+    created_at: nowIso(),
+  });
+
+  const origin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'http://127.0.0.1:4174';
+
+  return {
+    linkId,
+    profileId: target.id,
+    employeeCode: target.employee_code,
+    expiresAt,
+    activationUrl: `${origin}/?activate=${encodeURIComponent(rawToken)}`,
+  };
+}
+
+export function mockCancelActivationLink(profileId: string) {
+  const actor = requireActor();
+  if (!isManagerRole(actor.role)) throw new Error('MANAGER_REQUIRED');
+  const target = state.profiles.find((p) => p.id === profileId);
+  if (!target) throw new Error('EMPLOYEE_NOT_FOUND');
+  if (target.role !== 'employee') throw new Error('ACTIVATION_LINK_EMPLOYEE_ONLY');
+  const cancelledCount = closeMockActiveLinksAndPendingRequests(target.id, actor.id);
+  state.googleIdentityHistories.unshift({
+    id: uid('gih'),
+    organization_id: state.organizationId,
+    profile_id: target.id,
+    action: 'link_cancelled',
+    old_google_sub: null,
+    new_google_sub: null,
+    old_google_email: null,
+    new_google_email: null,
+    actor_id: actor.id,
+    reason: 'Quản lý hủy link kích hoạt đang mở',
+    created_at: nowIso(),
+  });
+  return { profileId: target.id, cancelledCount };
+}
+
+export function mockApproveGoogleLinkRequest(requestId: string, note?: string): DbProfile {
+  const actor = requireActor();
+  if (actor.role !== 'owner') throw new Error('OWNER_REQUIRED_FOR_GOOGLE_APPROVAL');
+  const req = state.googleLinkRequests.find((r) => r.id === requestId);
+  if (!req) throw new Error('LINK_REQUEST_NOT_FOUND');
+  if (req.status !== 'pending') throw new Error('LINK_REQUEST_NOT_PENDING');
+
+  const target = state.profiles.find((p) => p.id === req.profile_id);
+  if (!target) throw new Error('EMPLOYEE_NOT_FOUND');
+  if (!target.active) throw new Error('PROFILE_NOT_ACTIVE');
+  if (target.role !== 'employee') throw new Error('ACTIVATION_LINK_EMPLOYEE_ONLY');
+  if (target.google_sub) throw new Error('PROFILE_ALREADY_LINKED_UNLINK_FIRST');
+  if (state.profiles.some((p) => p.google_sub === req.google_sub)) {
+    throw new Error('GOOGLE_IDENTITY_ALREADY_BOUND');
+  }
+
+  const at = nowIso();
+  target.google_sub = req.google_sub;
+  target.google_email = req.google_email;
+  target.google_linked_at = at;
+
+  req.status = 'approved';
+  req.reviewed_by = actor.id;
+  req.reviewed_at = at;
+  req.review_note = note?.trim() || null;
+
+  state.googleIdentityHistories.unshift({
+    id: uid('gih'),
+    organization_id: state.organizationId,
+    profile_id: target.id,
+    action: 'link_approved',
+    old_google_sub: null,
+    new_google_sub: req.google_sub,
+    old_google_email: null,
+    new_google_email: req.google_email,
+    actor_id: actor.id,
+    reason: req.review_note || 'Chủ tiệm xác nhận liên kết Google 1 lần',
+    created_at: at,
+  });
+
+  return target;
+}
+
+export function mockRejectGoogleLinkRequest(requestId: string, note?: string): void {
+  const actor = requireActor();
+  if (actor.role !== 'owner') throw new Error('OWNER_REQUIRED_FOR_GOOGLE_APPROVAL');
+  const req = state.googleLinkRequests.find((r) => r.id === requestId);
+  if (!req) throw new Error('LINK_REQUEST_NOT_FOUND');
+  if (req.status !== 'pending') throw new Error('LINK_REQUEST_NOT_PENDING');
+
+  const at = nowIso();
+  req.status = 'rejected';
+  req.reviewed_by = actor.id;
+  req.reviewed_at = at;
+  req.review_note = note?.trim() || null;
+
+  state.googleIdentityHistories.unshift({
+    id: uid('gih'),
+    organization_id: state.organizationId,
+    profile_id: req.profile_id,
+    action: 'link_rejected',
+    old_google_sub: null,
+    new_google_sub: req.google_sub,
+    old_google_email: null,
+    new_google_email: req.google_email,
+    actor_id: actor.id,
+    reason: req.review_note || 'Chủ tiệm từ chối yêu cầu liên kết Google',
+    created_at: at,
+  });
+}
+
+export function mockUnlinkGoogleIdentity(profileId: string, reason?: string): DbProfile {
+  const actor = requireActor();
+  if (actor.role !== 'owner') throw new Error('OWNER_REQUIRED_FOR_GOOGLE_REVOKE');
+  const target = state.profiles.find((p) => p.id === profileId);
+  if (!target) throw new Error('EMPLOYEE_NOT_FOUND');
+  if (target.id === actor.id || target.role === 'owner') throw new Error('CANNOT_UNLINK_OWNER');
+
+  closeMockActiveLinksAndPendingRequests(target.id, actor.id);
+  const oldSub = target.google_sub ?? null;
+  const oldEmail = target.google_email ?? null;
+  target.google_sub = null;
+  target.google_email = null;
+  target.google_linked_at = null;
+  if (state.currentUserId === target.id) {
+    state.currentUserId = null;
+  }
+
+  state.googleIdentityHistories.unshift({
+    id: uid('gih'),
+    organization_id: state.organizationId,
+    profile_id: target.id,
+    action: 'google_unlinked',
+    old_google_sub: oldSub,
+    new_google_sub: null,
+    old_google_email: oldEmail,
+    new_google_email: null,
+    actor_id: actor.id,
+    reason: reason?.trim() || 'Chủ tiệm gỡ Gmail cũ để liên kết tài khoản Google mới',
+    created_at: nowIso(),
+  });
+  return target;
+}
+
+export function mockRevokeStaffAccess(profileId: string, reason?: string): DbProfile {
+  const actor = requireActor();
+  if (actor.role !== 'owner') throw new Error('OWNER_REQUIRED_FOR_GOOGLE_REVOKE');
+  const target = state.profiles.find((p) => p.id === profileId);
+  if (!target) throw new Error('EMPLOYEE_NOT_FOUND');
+  if (target.id === actor.id) throw new Error('CANNOT_REVOKE_SELF');
+  if (target.role === 'owner') throw new Error('CANNOT_REVOKE_OWNER');
+
+  closeMockActiveLinksAndPendingRequests(target.id, actor.id);
+  const oldSub = target.google_sub ?? null;
+  const oldEmail = target.google_email ?? null;
+  target.active = false;
+  target.google_sub = null;
+  target.google_email = null;
+  target.google_linked_at = null;
+  target.approved_manager_email = null;
+  if (state.currentUserId === target.id) {
+    state.currentUserId = null;
+  }
+
+  state.googleIdentityHistories.unshift({
+    id: uid('gih'),
+    organization_id: state.organizationId,
+    profile_id: target.id,
+    action: 'staff_revoked',
+    old_google_sub: oldSub,
+    new_google_sub: null,
+    old_google_email: oldEmail,
+    new_google_email: null,
+    actor_id: actor.id,
+    reason: reason?.trim() || 'Chủ tiệm thu hồi quyền truy cập nhân sự',
+    created_at: nowIso(),
+  });
+  return target;
 }
 
 export function mockFetchShopLocation(): DbLocation | null {
@@ -2301,6 +2868,23 @@ export interface MockAcceptanceAdapter {
   signIn: (loginId: string, pass: string) => ReturnType<typeof mockSignIn>;
   signInDemo: (employeeCode: string) => ReturnType<typeof mockSignInDemo>;
   signOut: () => void;
+  listGoogleTestAccounts: typeof mockListGoogleTestAccounts;
+  validateActivationToken: (token: string) => ReturnType<typeof mockValidateActivationToken>;
+  claimActivation: (
+    token: string,
+    mockEmail: string,
+  ) => ReturnType<typeof mockClaimActivation>;
+  signInGoogle: (
+    mockEmail: string,
+    portal: 'employee' | 'manager',
+  ) => ReturnType<typeof mockSignInGoogle>;
+  fetchGoogleLinkAdminState: typeof mockFetchGoogleLinkAdminState;
+  createActivationLink: (profileId: string, expiresInHours?: number) => ActivationLinkIssueResult;
+  cancelActivationLink: (profileId: string) => { profileId: string; cancelledCount: number };
+  approveGoogleLinkRequest: (requestId: string, note?: string) => DbProfile;
+  rejectGoogleLinkRequest: (requestId: string, note?: string) => void;
+  unlinkGoogleIdentity: (profileId: string, reason?: string) => DbProfile;
+  revokeStaffAccess: (profileId: string, reason?: string) => DbProfile;
   fetchProfile: typeof mockFetchProfile;
   fetchStaffProfiles: typeof mockFetchStaffProfiles;
   updateStaffProfile: (profileId: string, updates: Partial<DbProfile>) => DbProfile;
@@ -2312,7 +2896,7 @@ export interface MockAcceptanceAdapter {
   updateShopSettings: (updates: Partial<DbSettings>) => void;
   fetchWageHistories: typeof mockFetchWageHistories;
   fetchTodayAttendance: typeof mockFetchTodayAttendance;
-  fetchAttendanceForShift: typeof mockFetchAttendanceForShift;
+  fetchAttendanceForShift: (shiftId: string) => DbAttendanceEvent[];
   fetchAttendanceDashboard: typeof mockFetchAttendanceDashboard;
   fetchAttendanceShift: typeof mockFetchAttendanceShift;
   captureAttendance: (input: Parameters<typeof mockCaptureAttendance>[0]) => DbAttendanceEvent;
@@ -2361,6 +2945,48 @@ export function createMockAdapter(): MockAcceptanceAdapter {
     signOut: () => {
       mockSignOut();
       persistMockState();
+    },
+    listGoogleTestAccounts: () => mockListGoogleTestAccounts(),
+    validateActivationToken: (token) => mockValidateActivationToken(token),
+    claimActivation: (token, mockEmail) => {
+      const res = mockClaimActivation(token, mockEmail);
+      persistMockState();
+      return res;
+    },
+    signInGoogle: (mockEmail, portal) => {
+      const res = mockSignInGoogle(mockEmail, portal);
+      persistMockState();
+      return res;
+    },
+    fetchGoogleLinkAdminState: () => mockFetchGoogleLinkAdminState(),
+    createActivationLink: (profileId, expiresInHours) => {
+      const res = mockCreateActivationLink(profileId, expiresInHours);
+      persistMockState();
+      return res;
+    },
+    cancelActivationLink: (profileId) => {
+      const res = mockCancelActivationLink(profileId);
+      persistMockState();
+      return res;
+    },
+    approveGoogleLinkRequest: (requestId, note) => {
+      const res = mockApproveGoogleLinkRequest(requestId, note);
+      persistMockState();
+      return res;
+    },
+    rejectGoogleLinkRequest: (requestId, note) => {
+      mockRejectGoogleLinkRequest(requestId, note);
+      persistMockState();
+    },
+    unlinkGoogleIdentity: (profileId, reason) => {
+      const res = mockUnlinkGoogleIdentity(profileId, reason);
+      persistMockState();
+      return res;
+    },
+    revokeStaffAccess: (profileId, reason) => {
+      const res = mockRevokeStaffAccess(profileId, reason);
+      persistMockState();
+      return res;
     },
     fetchProfile: (userId) => mockFetchProfile(userId),
     fetchStaffProfiles: () => mockFetchStaffProfiles(),

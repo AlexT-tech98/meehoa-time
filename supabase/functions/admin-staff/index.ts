@@ -1,5 +1,15 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.116.0';
+import { sha256Hex } from '../google-auth/google-oidc.ts';
 import { verifyManagerGrantForSession, type ManagerGrantRecord } from './access-guard.ts';
+import {
+  GOOGLE_LINK_ACTIONS,
+  handleGoogleLinkAction,
+  type ActivationLinkSummary,
+  type AdminGoogleActor,
+  type AdminGoogleTargetProfile,
+  type GoogleIdentityHistoryEntry,
+  type PendingGoogleLinkRequest,
+} from './google-link-core.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -20,6 +30,8 @@ type StaffInput = {
   effectiveDate: string;
   phone?: string;
   password?: string;
+  authMode?: 'google_activation' | 'legacy_password';
+  approvedManagerEmail?: string;
 };
 
 function json(body: unknown, status = 200) {
@@ -92,6 +104,11 @@ function validateCustomPassword(password: string, employeeCode: string, role: Ro
   ) {
     throw new Error('WEAK_OR_COMPROMISED_PASSWORD');
   }
+}
+
+function resolveEmployeePortalOrigin(): string {
+  const configured = Deno.env.get('EMPLOYEE_PORTAL_ORIGIN')?.trim();
+  return configured ? configured.replace(/\/+$/, '') : 'https://chamcong.meehoasg.com';
 }
 
 Deno.serve(async (req: Request) => {
@@ -178,17 +195,33 @@ Deno.serve(async (req: Request) => {
       .maybeSingle();
     if (existing) throw new Error('EMPLOYEE_CODE_ALREADY_EXISTS');
 
-    const email = `${employeeCode.toLowerCase()}@auth.meehoasg.com`;
+    const approvedManagerEmail =
+      staff.role === 'admin' && staff.approvedManagerEmail?.trim()
+        ? staff.approvedManagerEmail.trim().toLowerCase()
+        : null;
+    if (approvedManagerEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(approvedManagerEmail)) {
+      throw new Error('INVALID_MANAGER_EMAIL');
+    }
+
     const customPassword = staff.password?.trim();
+    const usePasswordlessActivation =
+      staff.authMode === 'google_activation' ||
+      (!customPassword && staff.authMode !== 'legacy_password');
+
     if (customPassword) {
       validateCustomPassword(customPassword, employeeCode, staff.role);
     }
-    const temporaryPassword = customPassword || generatePassword();
+
+    const email = usePasswordlessActivation
+      ? `unbound-${crypto.randomUUID()}@auth.meehoasg.com`
+      : `${employeeCode.toLowerCase()}@auth.meehoasg.com`;
+    const initialPassword = customPassword || generatePassword();
 
     const { data: createdUser, error: createUserError } = await admin.auth.admin.createUser({
       email,
-      password: temporaryPassword,
+      password: initialPassword,
       email_confirm: true,
+      ban_duration: staff.role === 'employee' && usePasswordlessActivation ? '876000h' : 'none',
       app_metadata: {
         organization_id: actor.organization_id,
         employee_code: employeeCode,
@@ -214,6 +247,7 @@ Deno.serve(async (req: Request) => {
       monthly_salary: staff.payrollType === 'monthly' ? Number(staff.monthlySalary || 0) : 0,
       effective_date: staff.effectiveDate || new Date().toISOString().slice(0, 10),
       location_id: location?.id || null,
+      approved_manager_email: approvedManagerEmail,
     };
 
     const { data: profile, error: profileError } = await admin
@@ -244,20 +278,249 @@ Deno.serve(async (req: Request) => {
       action: 'provision_staff',
       entity_type: 'profiles',
       entity_id: profile.id,
-      metadata: { employee_code: employeeCode, role: staff.role },
+      metadata: {
+        employee_code: employeeCode,
+        role: staff.role,
+        auth_mode: usePasswordlessActivation ? 'google_activation' : 'legacy_password',
+      },
     });
 
-    return { profile, employeeCode, temporaryPassword };
+    return {
+      profile,
+      employeeCode,
+      temporaryPassword: usePasswordlessActivation ? '' : initialPassword,
+    };
   }
 
   try {
     const body = (await req.json()) as Record<string, unknown>;
+    const action = typeof body.action === 'string' ? body.action.trim() : '';
 
-    if (body.action === 'create') {
+    if (GOOGLE_LINK_ACTIONS.has(action)) {
+      const result = await handleGoogleLinkAction(actor as AdminGoogleActor, body, {
+        sha256Hex,
+        employeePortalOrigin: resolveEmployeePortalOrigin(),
+
+        async findTargetProfile(organizationId, profileId) {
+          const { data, error } = await admin
+            .from('profiles')
+            .select(
+              'id, organization_id, employee_code, full_name, role, active, google_sub, google_email, google_linked_at, approved_manager_email',
+            )
+            .eq('organization_id', organizationId)
+            .eq('id', profileId)
+            .maybeSingle();
+          if (error || !data) return null;
+          return data as AdminGoogleTargetProfile;
+        },
+
+        async findProfileIdByGoogleSub(googleSub) {
+          const { data, error } = await admin
+            .from('profiles')
+            .select('id')
+            .eq('google_sub', googleSub)
+            .maybeSingle();
+          if (error || !data) return null;
+          return data.id as string;
+        },
+
+        async cancelActiveLinksAndPendingRequests(organizationId, profileId, cancelledBy, cancelledAtIso) {
+          const { data: cancelledLinks } = await admin
+            .from('staff_activation_links')
+            .update({
+              status: 'cancelled',
+              cancelled_at: cancelledAtIso,
+              cancelled_by: cancelledBy,
+            })
+            .eq('organization_id', organizationId)
+            .eq('profile_id', profileId)
+            .eq('status', 'active')
+            .select('id');
+
+          await admin
+            .from('google_link_requests')
+            .update({
+              status: 'cancelled',
+              reviewed_by: cancelledBy,
+              reviewed_at: cancelledAtIso,
+              review_note: 'Tự động đóng khi cấp lại hoặc thu hồi liên kết',
+            })
+            .eq('organization_id', organizationId)
+            .eq('profile_id', profileId)
+            .eq('status', 'pending');
+
+          return Array.isArray(cancelledLinks) ? cancelledLinks.length : 0;
+        },
+
+        async insertActivationLink(input) {
+          const { data, error } = await admin
+            .from('staff_activation_links')
+            .insert({
+              organization_id: input.organizationId,
+              profile_id: input.profileId,
+              token_hash: input.tokenHash,
+              status: 'active',
+              expires_at: input.expiresAtIso,
+              created_by: input.createdBy,
+            })
+            .select('id')
+            .single();
+          if (error || !data) {
+            throw new Error(error?.message || 'ACTIVATION_LINK_CREATE_FAILED');
+          }
+          return { id: data.id as string };
+        },
+
+        async listLinkStatusForOrg(organizationId) {
+          const [reqRes, linkRes, histRes] = await Promise.all([
+            admin
+              .from('google_link_requests')
+              .select('*')
+              .eq('organization_id', organizationId)
+              .eq('status', 'pending')
+              .order('requested_at', { ascending: false }),
+            admin
+              .from('staff_activation_links')
+              .select('id, profile_id, status, expires_at, created_at')
+              .eq('organization_id', organizationId)
+              .eq('status', 'active')
+              .order('created_at', { ascending: false }),
+            admin
+              .from('google_identity_histories')
+              .select('*')
+              .eq('organization_id', organizationId)
+              .order('created_at', { ascending: false })
+              .limit(50),
+          ]);
+          return {
+            pendingRequests: (reqRes.data ?? []) as PendingGoogleLinkRequest[],
+            activeLinks: (linkRes.data ?? []) as ActivationLinkSummary[],
+            histories: (histRes.data ?? []) as GoogleIdentityHistoryEntry[],
+          };
+        },
+
+        async findLinkRequestById(organizationId, requestId) {
+          const { data, error } = await admin
+            .from('google_link_requests')
+            .select('*')
+            .eq('organization_id', organizationId)
+            .eq('id', requestId)
+            .maybeSingle();
+          if (error || !data) return null;
+          return data as PendingGoogleLinkRequest;
+        },
+
+        async bindGoogleIdentityToProfile(input) {
+          const { data, error } = await admin
+            .from('profiles')
+            .update({
+              google_sub: input.googleSub,
+              google_email: input.googleEmail,
+              google_linked_at: input.linkedAtIso,
+              google_linked_by: input.linkedBy,
+              updated_at: input.linkedAtIso,
+            })
+            .eq('organization_id', input.organizationId)
+            .eq('id', input.profileId)
+            .select(
+              'id, organization_id, employee_code, full_name, role, active, google_sub, google_email, google_linked_at, approved_manager_email',
+            )
+            .single();
+          if (error || !data) {
+            throw new Error(error?.message || 'GOOGLE_BIND_FAILED');
+          }
+          return data as AdminGoogleTargetProfile;
+        },
+
+        async markLinkRequestReviewed(input) {
+          const { error } = await admin
+            .from('google_link_requests')
+            .update({
+              status: input.status,
+              reviewed_by: input.reviewedBy,
+              reviewed_at: input.reviewedAtIso,
+              review_note: input.reviewNote,
+            })
+            .eq('organization_id', input.organizationId)
+            .eq('id', input.requestId)
+            .eq('status', 'pending');
+          if (error) {
+            throw new Error(error.message || 'LINK_REQUEST_UPDATE_FAILED');
+          }
+        },
+
+        async clearGoogleIdentityOnProfile(organizationId, profileId, options) {
+          const patch: Record<string, unknown> = {
+            google_sub: null,
+            google_email: null,
+            google_linked_at: null,
+            google_linked_by: null,
+            updated_at: new Date().toISOString(),
+          };
+          if (options.deactivate) {
+            patch.active = false;
+            patch.approved_manager_email = null;
+          }
+          const { data, error } = await admin
+            .from('profiles')
+            .update(patch)
+            .eq('organization_id', organizationId)
+            .eq('id', profileId)
+            .select(
+              'id, organization_id, employee_code, full_name, role, active, google_sub, google_email, google_linked_at, approved_manager_email',
+            )
+            .single();
+          if (error || !data) {
+            throw new Error(error?.message || 'GOOGLE_UNLINK_FAILED');
+          }
+          return data as AdminGoogleTargetProfile;
+        },
+
+        async banAuthUser(userId) {
+          await admin.auth.admin.updateUserById(userId, { ban_duration: '876000h' });
+        },
+
+        async unbanAuthUser(userId) {
+          await admin.auth.admin.updateUserById(userId, { ban_duration: 'none' });
+        },
+
+        async revokeUserSessions(userId) {
+          await admin.rpc('revoke_user_sessions', { p_user_id: userId });
+        },
+
+        async appendGoogleHistory(input) {
+          await admin.from('google_identity_histories').insert({
+            organization_id: input.organizationId,
+            profile_id: input.profileId,
+            action: input.action,
+            old_google_sub: input.oldGoogleSub ?? null,
+            new_google_sub: input.newGoogleSub ?? null,
+            old_google_email: input.oldGoogleEmail ?? null,
+            new_google_email: input.newGoogleEmail ?? null,
+            actor_id: input.actorId,
+            reason: input.reason ?? null,
+          });
+        },
+
+        async appendAuditLog(input) {
+          await admin.from('audit_logs').insert({
+            organization_id: input.organizationId,
+            actor_id: input.actorId,
+            action: input.action,
+            entity_type: input.entityType,
+            entity_id: input.entityId,
+            metadata: input.metadata,
+          });
+        },
+      });
+      return json(result.body, result.status);
+    }
+
+    if (action === 'create') {
       return json(await createOne(body.staff as StaffInput));
     }
 
-    if (body.action === 'bulk_create') {
+    if (action === 'bulk_create') {
       const staff = Array.isArray(body.staff) ? (body.staff as StaffInput[]).slice(0, 100) : [];
       if (staff.length === 0) return json({ error: 'EMPTY_STAFF_LIST' }, 400);
       const created: unknown[] = [];
@@ -275,7 +538,7 @@ Deno.serve(async (req: Request) => {
       return json({ created, failed });
     }
 
-    if (body.action === 'reset_password') {
+    if (action === 'reset_password') {
       const employeeCode = normalizeEmployeeCode(String(body.employeeCode ?? ''));
       const { data: profile, error: profileError } = await admin
         .from('profiles')

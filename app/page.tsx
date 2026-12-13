@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeftRight,
+  Ban,
   Building2,
   CalendarDays,
   Check,
@@ -15,18 +16,22 @@ import {
   Copy,
   FileSpreadsheet,
   LayoutDashboard,
+  Link2,
   Lock,
   LocateFixed,
   LogOut,
+  Mail,
   MapPin,
   Pencil,
   Plus,
+  RefreshCw,
   Save,
   Settings2,
   ShieldCheck,
   Sparkles,
   UserCircle2,
   Users,
+  UserX,
   X,
 } from 'lucide-react';
 import { hasSupabase, supabase } from '@/lib/supabase';
@@ -38,10 +43,30 @@ import {
   splitShiftByVnDate,
 } from '@/lib/time-engine';
 import {
+  extractAndStripActivationToken,
+  extractAndStripOAuthCallbackParams,
+  setPendingActivationToken,
+} from '@/lib/google-oauth';
+import {
   getSession,
   signIn,
   signInMockDemo,
+  signInManagerWithAccess,
+  signInMockGoogleAccount,
   signOut,
+  startGoogleOAuthFlow,
+  completeGoogleOAuthCallback,
+  fetchGoogleAuthConfig,
+  listMockGoogleTestAccounts,
+  validateMockActivationTokenStatus,
+  claimMockActivationWithGoogle,
+  fetchGoogleLinkAdminState,
+  createStaffActivationLink,
+  cancelStaffActivationLink,
+  approveGoogleLinkRequest,
+  rejectGoogleLinkRequest,
+  unlinkStaffGoogleIdentity,
+  revokeStaffAccess,
   fetchProfile,
   fetchStaffProfiles,
   updateStaffProfile,
@@ -76,7 +101,7 @@ import {
   isMockAcceptanceEnabled,
   provisionStaff,
   bulkProvisionStaff,
-  resetStaffPassword,
+  ActivationLinkIssueResult,
   ApprovalItemData,
   DbAttendanceDashboard,
   DbAttendanceDashboardShift,
@@ -86,6 +111,8 @@ import {
   DbPayrollPeriod,
   DbProfile,
   EmployeeExceptionItem,
+  GoogleLinkAdminState,
+  MockGoogleTestAccount,
   ReviewApprovalOptions,
   ShiftSwapRequestData,
   SwappableShiftItem,
@@ -121,6 +148,10 @@ export interface UserProfile {
   allowance: number;
   effectiveDate: string;
   locationName: string;
+  googleSub?: string | null;
+  googleEmail?: string | null;
+  googleLinkedAt?: string | null;
+  approvedManagerEmail?: string | null;
 }
 
 export type ApprovalItem = ApprovalItemData;
@@ -335,6 +366,66 @@ function formatBusinessError(err: unknown, fallback: string): string {
     ['ONLY_REQUESTER_CAN_CANCEL', 'Chỉ người gửi yêu cầu mới có quyền hủy yêu cầu đổi ca này.'],
     ['PAYROLL_LOCKED', 'Kỳ lương đã khóa, không thể thay đổi giờ công.'],
     ['ONLY_MANAGER', 'Chỉ quản lý mới có quyền thực hiện thao tác này.'],
+    [
+      'ACTIVATION_LINK_INVALID_OR_EXPIRED',
+      'Link kích hoạt không hợp lệ, đã hết hạn hoặc đã được sử dụng. Hãy nhờ quản lý cấp lại link mới.',
+    ],
+    [
+      'ACTIVATION_LINK_EMPLOYEE_ONLY',
+      'Link kích hoạt nhân viên tuyệt đối không áp dụng cho tài khoản quản lý hoặc chủ tiệm.',
+    ],
+    [
+      'GOOGLE_ACCOUNT_NOT_APPROVED',
+      'Tài khoản Google này chưa được liên kết với hồ sơ nhân viên nào của cửa hàng.',
+    ],
+    [
+      'GOOGLE_LINK_PENDING_APPROVAL',
+      'Yêu cầu liên kết tài khoản Google của bạn đang chờ chủ tiệm xác nhận 1 lần.',
+    ],
+    [
+      'GOOGLE_IDENTITY_ALREADY_BOUND',
+      'Tài khoản Google này đã được gắn với một hồ sơ nhân viên khác.',
+    ],
+    [
+      'GOOGLE_IDENTITY_ALREADY_PENDING',
+      'Tài khoản Google này đang có yêu cầu liên kết chờ chủ tiệm duyệt.',
+    ],
+    [
+      'PROFILE_ALREADY_HAS_PENDING_REQUEST',
+      'Hồ sơ nhân viên này đang có yêu cầu chờ chủ tiệm xác nhận.',
+    ],
+    [
+      'PROFILE_ALREADY_LINKED_UNLINK_FIRST',
+      'Hồ sơ này đã liên kết Gmail. Chủ tiệm cần gỡ liên kết cũ trước khi tạo link mới.',
+    ],
+    ['GOOGLE_EMAIL_NOT_VERIFIED', 'Email Google chưa được Google xác minh.'],
+    [
+      'GOOGLE_OAUTH_NOT_CONFIGURED',
+      'Chưa cấu hình Google OAuth (Client ID / Secret) cho môi trường này.',
+    ],
+    [
+      'GOOGLE_OAUTH_STATE_EXPIRED',
+      'Phiên xác thực Google đã hết hạn. Vui lòng bấm Đăng nhập bằng Google lại.',
+    ],
+    [
+      'GOOGLE_ACCESS_DENIED',
+      'Bạn đã hủy chọn tài khoản Google hoặc từ chối quyền đăng nhập.',
+    ],
+    [
+      'MANAGER_PROFILE_NOT_APPROVED',
+      'Email Cloudflare Access chưa được gán cho hồ sơ Quản lý/Chủ tiệm đang hoạt động.',
+    ],
+    [
+      'OWNER_REQUIRED_FOR_GOOGLE_APPROVAL',
+      'Chỉ Chủ tiệm (Owner) mới có quyền duyệt liên kết tài khoản Google.',
+    ],
+    [
+      'OWNER_REQUIRED_FOR_GOOGLE_REVOKE',
+      'Chỉ Chủ tiệm (Owner) mới có quyền đổi Gmail hoặc thu hồi quyền nhân sự.',
+    ],
+    ['DUPLICATE_GOOGLE_IDENTITY', 'Phát hiện trùng định danh Google, hệ thống đã chặn đăng nhập.'],
+    ['INVALID_MANAGER_EMAIL', 'Email Google quản lý không đúng định dạng.'],
+    ['PROFILE_NOT_ACTIVE', 'Hồ sơ nhân sự đang tạm khóa hoặc đã bị thu hồi quyền.'],
   ];
   for (const [code, text] of codeMap) {
     if (raw.includes(code)) return text;
@@ -363,6 +454,10 @@ function mapDbProfileToUser(
     allowance: 0,
     effectiveDate: p.effective_date || localDateIso(new Date()),
     locationName,
+    googleSub: p.google_sub ?? null,
+    googleEmail: p.google_email ?? null,
+    googleLinkedAt: p.google_linked_at ?? null,
+    approvedManagerEmail: p.approved_manager_email ?? null,
   };
 }
 
@@ -406,15 +501,176 @@ function LoginScreen({
 }) {
   const [loginId, setLoginId] = useState('');
   const [password, setPassword] = useState('');
+  const [showLegacyManagerForm, setShowLegacyManagerForm] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [activationToken, setActivationToken] = useState<string | null>(null);
+  const [pendingClaimedEmail, setPendingClaimedEmail] = useState<string | null>(null);
+  const [googleAuthEnabled, setGoogleAuthEnabled] = useState<boolean>(false);
+  const [mockGoogleAccounts, setMockGoogleAccounts] = useState<MockGoogleTestAccount[]>([]);
   const employeePortal = isEmployeePortalMode();
   const visibleError = errorMsg || externalError || null;
+
+  useEffect(() => {
+    let mounted = true;
+    void Promise.resolve().then(async () => {
+      if (!mounted) return;
+      const cb = extractAndStripOAuthCallbackParams();
+      const token = extractAndStripActivationToken();
+
+      const cfg = await fetchGoogleAuthConfig();
+      if (mounted) setGoogleAuthEnabled(cfg.googleAuthEnabled);
+
+      if (isMockAcceptanceEnabled()) {
+        const items = await listMockGoogleTestAccounts();
+        if (mounted) setMockGoogleAccounts(items);
+      }
+
+      if (!mounted) return;
+
+      if (cb?.error) {
+        setErrorMsg(
+          formatBusinessError(
+            new Error(cb.error === 'access_denied' ? 'GOOGLE_ACCESS_DENIED' : cb.error),
+            'Không thể xác thực Google',
+          ),
+        );
+        if (token && employeePortal) setActivationToken(token);
+        return;
+      }
+
+      if (cb?.code && cb?.state) {
+        setLoading(true);
+        setErrorMsg(null);
+        try {
+          const result = await completeGoogleOAuthCallback({ code: cb.code, state: cb.state });
+          if (!mounted) return;
+          if (result.kind === 'pending_approval') {
+            setPendingClaimedEmail(result.googleEmail);
+            setActivationToken(null);
+            return;
+          }
+          const sess = await getSession();
+          if (sess?.user) {
+            const prof = await fetchProfile(sess.user.id);
+            if (!prof) {
+              setErrorMsg('Tài khoản Google này chưa gắn hồ sơ đang hoạt động.');
+              return;
+            }
+            if (employeePortal && prof.role !== 'employee') {
+              await signOut();
+              setErrorMsg(
+                formatBusinessError(
+                  new Error('MANAGER_PORTAL_REQUIRED'),
+                  'Vui lòng dùng cổng quản lý.',
+                ),
+              );
+              return;
+            }
+            onLoginSuccess(mapDbProfileToUser(prof, storeName));
+          }
+        } catch (err: unknown) {
+          if (mounted) {
+            setErrorMsg(formatBusinessError(err, 'Không hoàn tất được xác thực Google'));
+          }
+        } finally {
+          if (mounted) setLoading(false);
+        }
+        return;
+      }
+
+      if (token && employeePortal) {
+        setActivationToken(token);
+        if (isMockAcceptanceEnabled()) {
+          const status = await validateMockActivationTokenStatus(token);
+          if (mounted && !status.valid) {
+            setErrorMsg(
+              formatBusinessError(
+                new Error(status.reason || 'ACTIVATION_LINK_INVALID_OR_EXPIRED'),
+                'Link kích hoạt không hợp lệ hoặc đã hết hạn.',
+              ),
+            );
+          }
+        }
+      }
+    });
+
+    return () => {
+      mounted = false;
+    };
+  }, [employeePortal, onLoginSuccess, storeName]);
+
+  const finishAuthenticatedLogin = async () => {
+    const sess = await getSession();
+    if (!sess?.user) {
+      setErrorMsg('Không tạo được phiên đăng nhập.');
+      return;
+    }
+    const prof = await fetchProfile(sess.user.id);
+    if (!prof) {
+      setErrorMsg('Tài khoản chưa được liên kết hồ sơ đang hoạt động trong MEEHOA.');
+      return;
+    }
+    if (employeePortal && prof.role !== 'employee') {
+      await signOut();
+      setErrorMsg(
+        'Cổng này chỉ dành cho tài khoản nhân viên. Quản lý vui lòng đăng nhập ở cổng quản lý.',
+      );
+      return;
+    }
+    onLoginSuccess(mapDbProfileToUser(prof, storeName));
+  };
+
+  const handleEmployeeGoogleSignIn = async () => {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      await startGoogleOAuthFlow({
+        mode: activationToken ? 'claim_activation' : 'employee_google_login',
+        ...(activationToken ? { activationToken } : {}),
+      });
+    } catch (err: unknown) {
+      setErrorMsg(formatBusinessError(err, 'Không mở được đăng nhập Google'));
+      setLoading(false);
+    }
+  };
+
+  const handleManagerGoogleAccessLogin = async () => {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      await signInManagerWithAccess();
+      await finishAuthenticatedLogin();
+    } catch (err: unknown) {
+      setErrorMsg(formatBusinessError(err, 'Không thể xác thực cổng quản lý'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleMockGoogleAction = async (mockEmail: string) => {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      if (activationToken && employeePortal) {
+        const claimed = await claimMockActivationWithGoogle(activationToken, mockEmail);
+        setPendingClaimedEmail(claimed.googleEmail);
+        setActivationToken(null);
+        return;
+      }
+      await signInMockGoogleAccount(mockEmail, employeePortal ? 'employee' : 'manager');
+      await finishAuthenticatedLogin();
+    } catch (err: unknown) {
+      setErrorMsg(formatBusinessError(err, 'Không thể xác thực tài khoản Google giả lập'));
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const handleSubmit = async (e: React.SyntheticEvent) => {
     e.preventDefault();
     if (!loginId.trim() || !password.trim()) {
-      setErrorMsg('Vui lòng điền đầy đủ mã nhân viên và mật khẩu');
+      setErrorMsg('Vui lòng điền đầy đủ mã đăng nhập và mật khẩu');
       return;
     }
     setLoading(true);
@@ -422,26 +678,12 @@ function LoginScreen({
     try {
       const data = await signIn(loginId.trim(), password);
       if (data?.session?.user) {
-        const prof = await fetchProfile(data.session.user.id);
-        if (prof) {
-          if (employeePortal && prof.role !== 'employee') {
-            await signOut();
-            setErrorMsg(
-              'Cổng này chỉ dành cho tài khoản nhân viên. Quản lý vui lòng đăng nhập ở cổng quản lý.',
-            );
-            return;
-          }
-          const user = mapDbProfileToUser(prof, storeName);
-          onLoginSuccess(user);
-        } else {
-          setErrorMsg('Tài khoản chưa được liên kết hồ sơ nhân viên trong tổ chức MEEHOA');
-        }
+        await finishAuthenticatedLogin();
       }
     } catch (err: unknown) {
-      console.error('Sign in error:', err);
       const msg = err instanceof Error ? err.message : 'Đăng nhập không thành công';
       if (msg.includes('Invalid login credentials')) {
-        setErrorMsg('Mã nhân viên hoặc mật khẩu không chính xác. Vui lòng kiểm tra lại.');
+        setErrorMsg('Mã đăng nhập hoặc mật khẩu không chính xác. Vui lòng kiểm tra lại.');
       } else {
         setErrorMsg(formatBusinessError(err, msg));
       }
@@ -456,10 +698,7 @@ function LoginScreen({
     try {
       const data = await signInMockDemo(employeeCode);
       if (data?.session?.user) {
-        const prof = await fetchProfile(data.session.user.id);
-        if (prof) {
-          onLoginSuccess(mapDbProfileToUser(prof, storeName));
-        }
+        await finishAuthenticatedLogin();
       }
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : 'Không vào nhanh được tài khoản thử');
@@ -469,125 +708,292 @@ function LoginScreen({
   };
 
   return (
-    <div className="min-h-screen bg-[#fffaf5] flex flex-col justify-center items-center px-4 py-12 relative overflow-hidden">
+    <div className="min-h-screen bg-[#fffaf5] flex flex-col justify-center items-center px-4 py-10 relative overflow-hidden">
       <div className="absolute -top-32 -left-32 w-96 h-96 bg-emerald-100/60 rounded-full blur-3xl pointer-events-none" />
       <div className="absolute -bottom-32 -right-32 w-96 h-96 bg-amber-100/60 rounded-full blur-3xl pointer-events-none" />
 
       <div className="w-full max-w-md relative z-10">
-        <div className="text-center mb-8">
+        <div className="text-center mb-7">
           <div className="inline-flex items-center justify-center size-20 rounded-3xl bg-[#176448] text-white shadow-xl shadow-emerald-950/20 mb-4 ring-8 ring-emerald-50">
             <span className="text-3xl font-extrabold tracking-tight">M</span>
           </div>
-          <h1 className="text-3xl font-bold tracking-tight text-[#17231d]">
-            MEEHOA TIME
-          </h1>
+          <h1 className="text-3xl font-bold tracking-tight text-[#17231d]">MEEHOA TIME</h1>
           <p className="text-xs font-semibold text-emerald-800 mt-1 uppercase tracking-widest">
             {storeName}
           </p>
           <p className="text-xs text-muted-foreground mt-2 max-w-xs mx-auto">
             {employeePortal
-              ? 'Cổng nhân viên · Xem lịch làm & Chấm công GPS 120m'
-              : 'Hệ thống Chấm công GPS Geofence, Xếp lịch ca & Quản lý lương'}
+              ? 'Cổng nhân viên · Đăng nhập bằng Google để xem lịch & chấm công GPS'
+              : 'Cổng quản lý · Bảo vệ Cloudflare Access & kiểm quyền máy chủ'}
           </p>
         </div>
 
-        <div className="rounded-[32px] border border-emerald-100 bg-white/95 p-8 shadow-xl backdrop-blur-md">
-          {import.meta.env.VITE_MOCK_ACCEPTANCE === '1' && (
-            <div className="mb-5 rounded-2xl border border-amber-200 bg-amber-50/90 p-3.5">
-              <p className="text-[11px] font-bold uppercase tracking-wider text-amber-800">
-                Chế độ xem thử dữ liệu giả — chọn vai trò vào nhanh
-              </p>
-              <div className="mt-2.5 grid grid-cols-3 gap-2">
-                {[
-                  { code: 'QL01', label: 'Quản lý (QL01)' },
-                  { code: 'NV01', label: 'NV giờ (NV01)' },
-                  { code: 'NV02', label: 'NV tháng (NV02)' },
-                ].map((demo) => (
+        <div className="rounded-[32px] border border-emerald-100 bg-white/95 p-7 shadow-xl backdrop-blur-md">
+          {pendingClaimedEmail ? (
+            <div className="space-y-4 text-center">
+              <div className="mx-auto grid size-14 place-items-center rounded-2xl bg-emerald-100 text-emerald-800">
+                <CheckCircle2 className="size-7" />
+              </div>
+              <div>
+                <p className="text-xs font-bold uppercase tracking-wider text-emerald-800">
+                  Yêu cầu đang chờ xác nhận
+                </p>
+                <h2 className="mt-1 text-lg font-bold text-foreground">
+                  Đã gửi yêu cầu liên kết Google
+                </h2>
+                <p className="mt-2 text-xs leading-5 text-muted-foreground">
+                  Email đã xác minh với Google:{' '}
+                  <strong className="text-foreground">{pendingClaimedEmail}</strong>
+                </p>
+              </div>
+              <div className="rounded-2xl border border-amber-200 bg-amber-50/90 p-3.5 text-left text-xs text-amber-950">
+                <p className="font-bold">Chủ tiệm cần xác nhận 1 lần trước khi bạn sử dụng</p>
+                <p className="mt-1 leading-5">
+                  Trong lúc chờ duyệt, hệ thống giữ an toàn tuyệt đối và chưa mở xem lịch làm, bảng lương hay chấm công.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingClaimedEmail(null);
+                  setPendingActivationToken(null);
+                  setActivationToken(null);
+                  setErrorMsg(null);
+                }}
+                className="flex h-11 w-full items-center justify-center rounded-2xl border bg-background px-4 text-xs font-bold hover:bg-muted transition"
+              >
+                Quay lại màn hình đăng nhập
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="mb-5">
+                <h2 className="text-lg font-bold text-foreground">
+                  {activationToken && employeePortal
+                    ? 'Kích hoạt tài khoản nhân viên'
+                    : employeePortal
+                      ? 'Đăng nhập nhân viên'
+                      : 'Đăng nhập Chủ tiệm / Quản lý'}
+                </h2>
+                <p className="text-xs text-muted-foreground mt-1 leading-5">
+                  {activationToken && employeePortal
+                    ? 'Chọn tài khoản Google cá nhân của bạn để gửi yêu cầu liên kết chờ chủ tiệm duyệt 1 lần.'
+                    : employeePortal
+                      ? 'Bấm Đăng nhập bằng Google. Không cần nhớ mã nhân viên, mật khẩu hay nhập mã OTP.'
+                      : 'Một chạm nhận phiên quản lý từ chứng chỉ Cloudflare Access (Google hoặc OTP dự phòng).'}
+                </p>
+              </div>
+
+              {visibleError && (
+                <div className="mb-5 rounded-2xl border border-rose-200 bg-rose-50 p-4 text-xs font-medium text-rose-700 flex items-start gap-2.5">
+                  <AlertCircle className="size-4 shrink-0 mt-0.5" />
+                  <span>{visibleError}</span>
+                </div>
+              )}
+
+              {employeePortal ? (
+                <div className="space-y-4">
+                  {import.meta.env.VITE_MOCK_ACCEPTANCE !== '1' ? (
+                    <button
+                      type="button"
+                      disabled={loading || !googleAuthEnabled}
+                      onClick={() => void handleEmployeeGoogleSignIn()}
+                      className="flex h-12 w-full items-center justify-center gap-2.5 rounded-2xl bg-[#176448] px-5 text-sm font-bold text-white shadow-md hover:bg-[#124d37] transition active:scale-[0.99] disabled:opacity-60 cursor-pointer"
+                    >
+                      <Mail className="size-4" />
+                      <span>
+                        {loading
+                          ? 'Đang chuyển tới Google...'
+                          : activationToken
+                            ? 'Chọn tài khoản Google để gửi yêu cầu'
+                            : 'Đăng nhập bằng Google'}
+                      </span>
+                    </button>
+                  ) : (
+                    <div className="rounded-2xl border border-amber-200 bg-amber-50/90 p-3.5 space-y-2.5">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-amber-900">
+                        {activationToken
+                          ? 'Giả lập Google OAuth (Mock) · Chọn Gmail để gửi yêu cầu liên kết'
+                          : 'Giả lập Google Sign-In (Local Mock · Không nối kho thật)'}
+                      </p>
+                      <div className="space-y-1.5">
+                        {mockGoogleAccounts.map((acc) => (
+                          <button
+                            key={acc.id}
+                            type="button"
+                            disabled={loading}
+                            onClick={() => void handleMockGoogleAction(acc.email)}
+                            className="flex w-full items-center justify-between rounded-xl border border-amber-300 bg-white px-3 py-2 text-left text-xs hover:bg-amber-100/70 transition disabled:opacity-60 cursor-pointer"
+                          >
+                            <div className="min-w-0 pr-2">
+                              <p className="font-bold text-foreground truncate">{acc.label}</p>
+                              <p className="text-[11px] text-muted-foreground truncate">{acc.email}</p>
+                            </div>
+                            <span className="shrink-0 rounded-lg bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-900">
+                              {activationToken ? 'Gửi yêu cầu' : 'Chọn'}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                      {!activationToken && (
+                        <div className="pt-2 border-t border-amber-200/80 flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            disabled={loading}
+                            onClick={() => {
+                              setErrorMsg(null);
+                              setActivationToken('mock-activate-nv02-valid');
+                            }}
+                            className="rounded-xl border border-amber-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
+                          >
+                            Mở link kích hoạt (NV02)
+                          </button>
+                          <button
+                            type="button"
+                            disabled={loading}
+                            onClick={() => {
+                              setActivationToken('mock-activate-expired');
+                              setErrorMsg(
+                                formatBusinessError(
+                                  new Error('ACTIVATION_LINK_INVALID_OR_EXPIRED'),
+                                  'Link kích hoạt đã hết hạn.',
+                                ),
+                              );
+                            }}
+                            className="rounded-xl border border-amber-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
+                          >
+                            Thử link hết hạn
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {!googleAuthEnabled && import.meta.env.VITE_MOCK_ACCEPTANCE !== '1' && (
+                    <p className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
+                      Google OAuth chưa được kích hoạt trên máy chủ cho môi trường này. Vui lòng hoàn tất cấu hình Google Client ID/Secret trước khi nhân viên sử dụng.
+                    </p>
+                  )}
+
+                  {activationToken && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPendingActivationToken(null);
+                        setActivationToken(null);
+                        setErrorMsg(null);
+                      }}
+                      className="flex h-10 w-full items-center justify-center rounded-2xl border bg-background px-4 text-xs font-bold text-muted-foreground hover:bg-muted transition"
+                    >
+                      Hủy kích hoạt · Quay lại đăng nhập
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-4">
                   <button
-                    key={demo.code}
                     type="button"
                     disabled={loading}
-                    onClick={() => void handleDemoRoleLogin(demo.code)}
-                    className="rounded-xl border border-amber-300 bg-white px-2 py-2 text-[11px] font-bold text-amber-900 hover:bg-amber-100 transition disabled:opacity-60 cursor-pointer"
+                    onClick={() => void handleManagerGoogleAccessLogin()}
+                    className="flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-[#176448] px-5 text-sm font-bold text-white shadow-md hover:bg-[#124d37] transition active:scale-[0.99] disabled:opacity-60 cursor-pointer"
                   >
-                    {demo.label}
+                    <ShieldCheck className="size-4" />
+                    <span>
+                      {loading
+                        ? 'Đang xác thực phiên quản lý...'
+                        : import.meta.env.VITE_MOCK_ACCEPTANCE === '1'
+                          ? 'Vào Chủ tiệm (Access + Google giả lập)'
+                          : 'Tiếp tục với Google (Cloudflare Access)'}
+                    </span>
                   </button>
-                ))}
-              </div>
-            </div>
-          )}
 
-          <div className="mb-6">
-            <h2 className="text-lg font-bold text-foreground">
-              {employeePortal ? 'Đăng nhập nhân viên' : 'Đăng nhập hệ thống'}
-            </h2>
-            <p className="text-xs text-muted-foreground mt-0.5">
-              Nhập mã nhân viên và mật khẩu được cấp để bắt đầu
-            </p>
-          </div>
+                  {import.meta.env.VITE_MOCK_ACCEPTANCE === '1' && (
+                    <div className="rounded-2xl border border-amber-200 bg-amber-50/90 p-3.5">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-amber-800">
+                        Chế độ thử nhanh vai trò (Local Mock)
+                      </p>
+                      <div className="mt-2 grid grid-cols-3 gap-2">
+                        {[
+                          { code: 'QL01', label: 'Chủ tiệm (QL01)' },
+                          { code: 'NV01', label: 'NV giờ (NV01)' },
+                          { code: 'NV02', label: 'NV tháng (NV02)' },
+                        ].map((demo) => (
+                          <button
+                            key={demo.code}
+                            type="button"
+                            disabled={loading}
+                            onClick={() => void handleDemoRoleLogin(demo.code)}
+                            className="rounded-xl border border-amber-300 bg-white px-2 py-2 text-[11px] font-bold text-amber-900 hover:bg-amber-100 transition disabled:opacity-60 cursor-pointer"
+                          >
+                            {demo.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
-          {visibleError && (
-            <div className="mb-5 rounded-2xl border border-rose-200 bg-rose-50 p-4 text-xs font-medium text-rose-700 flex items-start gap-2.5">
-              <AlertCircle className="size-4 shrink-0 mt-0.5" />
-              <span>{visibleError}</span>
-            </div>
-          )}
+                  <div className="pt-2 border-t">
+                    <button
+                      type="button"
+                      onClick={() => setShowLegacyManagerForm((v) => !v)}
+                      className="text-xs font-semibold text-muted-foreground hover:text-foreground transition"
+                    >
+                      {showLegacyManagerForm
+                        ? 'Ẩn đăng nhập dự phòng bằng mã'
+                        : 'Đăng nhập dự phòng (mã quản lý & mật khẩu)'}
+                    </button>
 
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <div>
-              <label htmlFor="login-id" className="block text-xs font-bold text-foreground mb-1.5">
-                Mã nhân viên
-              </label>
-              <input
-                id="login-id"
-                type="text"
-                autoCapitalize="characters"
-                required
-                value={loginId}
-                onChange={(e) => setLoginId(e.target.value.toUpperCase())}
-                placeholder={employeePortal ? 'Ví dụ: NV01' : 'Ví dụ: QL01 hoặc NV01'}
-                className="h-12 w-full rounded-2xl border border-input bg-background px-4 text-sm outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="login-password" className="block text-xs font-bold text-foreground mb-1.5">
-                Mật khẩu
-              </label>
-              <input
-                id="login-password"
-                type="password"
-                required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••"
-                className="h-12 w-full rounded-2xl border border-input bg-background px-4 text-sm outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={loading}
-              className="mt-2 flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-[#176448] px-5 text-sm font-bold text-white shadow-md hover:bg-[#124d37] transition active:scale-[0.99] disabled:opacity-60 cursor-pointer"
-            >
-              {loading ? (
-                <>
-                  <div className="size-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                  <span>Đang xác thực...</span>
-                </>
-              ) : (
-                <>
-                  <Lock className="size-4" />
-                  <span>Đăng nhập</span>
-                </>
+                    {showLegacyManagerForm && (
+                      <form onSubmit={handleSubmit} className="mt-3 space-y-3">
+                        <div>
+                          <label htmlFor="login-id" className="block text-xs font-bold text-foreground mb-1">
+                            Mã quản lý
+                          </label>
+                          <input
+                            id="login-id"
+                            type="text"
+                            autoCapitalize="characters"
+                            required
+                            value={loginId}
+                            onChange={(e) => setLoginId(e.target.value.toUpperCase())}
+                            placeholder="Ví dụ: QL01"
+                            className="h-11 w-full rounded-2xl border border-input bg-background px-4 text-sm outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="login-password" className="block text-xs font-bold text-foreground mb-1">
+                            Mật khẩu
+                          </label>
+                          <input
+                            id="login-password"
+                            type="password"
+                            required
+                            value={password}
+                            onChange={(e) => setPassword(e.target.value)}
+                            placeholder="••••••••"
+                            className="h-11 w-full rounded-2xl border border-input bg-background px-4 text-sm outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20"
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          disabled={loading}
+                          className="flex h-11 w-full items-center justify-center gap-2 rounded-2xl border bg-background px-4 text-xs font-bold hover:bg-muted transition disabled:opacity-60"
+                        >
+                          <Lock className="size-3.5" />
+                          <span>Đăng nhập dự phòng</span>
+                        </button>
+                      </form>
+                    )}
+                  </div>
+                </div>
               )}
-            </button>
-          </form>
+            </>
+          )}
 
           <div className="mt-6 pt-5 border-t text-center text-xs text-muted-foreground">
-            <p>Chưa có tài khoản hoặc quên mật khẩu?</p>
+            <p>Cần link kích hoạt mới hoặc đổi Gmail?</p>
             <p className="mt-1 font-semibold text-emerald-800">
-              Vui lòng liên hệ Quản lý cửa hàng
+              Liên hệ Chủ tiệm để cấp link riêng hoặc duyệt liên kết
             </p>
           </div>
         </div>
@@ -1248,6 +1654,11 @@ export default function Home() {
     }
   };
 
+  const reloadStaffList = async () => {
+    const allProfs = await fetchStaffProfiles();
+    setStaffList(allProfs.map((p) => mapDbProfileToUser(p, shopSettings.storeName)));
+  };
+
   const handleAddNewStaff = async (newMember: UserProfile) => {
     try {
       const result = await provisionStaff({
@@ -1259,14 +1670,22 @@ export default function Home() {
         monthlySalary: newMember.monthlySalary,
         effectiveDate: newMember.effectiveDate,
         phone: newMember.phone,
+        authMode: 'google_activation',
+        approvedManagerEmail: newMember.approvedManagerEmail ?? undefined,
       });
       const mapped = mapDbProfileToUser(result.profile, shopSettings.storeName);
       setStaffList((prev) => [...prev, mapped]);
-      const credential = `${result.employeeCode} / ${result.temporaryPassword}`;
-      if (navigator.clipboard) {
-        await navigator.clipboard.writeText(credential).catch(() => undefined);
+      if (result.temporaryPassword) {
+        const credential = `${result.employeeCode} / ${result.temporaryPassword}`;
+        if (navigator.clipboard) {
+          await navigator.clipboard.writeText(credential).catch(() => undefined);
+        }
+        setToast(`Đã tạo ${result.employeeCode}. User/pass tạm đã được copy.`);
+      } else {
+        setToast(
+          `Đã tạo hồ sơ ${result.employeeCode} (không mật khẩu). Vào mục Liên kết Google để tạo link kích hoạt gửi riêng.`,
+        );
       }
-      setToast(`Đã tạo ${result.employeeCode}. User/pass tạm đã được copy.`);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Lỗi thêm nhân viên';
       setToast('Lỗi tạo tài khoản: ' + msg);
@@ -1547,6 +1966,7 @@ export default function Home() {
             onUpdateSettings={handleUpdateShopSettings}
             staff={staffList}
             onUpdateStaff={setStaffList}
+            onReloadStaff={reloadStaffList}
             onSaveStaffEdit={handleSaveStaffEdit}
             onAddNewStaff={handleAddNewStaff}
             wageHistories={wageHistories}
@@ -4249,6 +4669,7 @@ function SettingsTab({
   staff,
   onResetDemoData,
   onUpdateStaff,
+  onReloadStaff,
   onSaveStaffEdit,
   onAddNewStaff,
   wageHistories,
@@ -4266,6 +4687,7 @@ function SettingsTab({
   onUpdateSettings: (s: ShopSettingsConfig) => void;
   staff: UserProfile[];
   onUpdateStaff: React.Dispatch<React.SetStateAction<UserProfile[]>>;
+  onReloadStaff?: () => Promise<void>;
   wageHistories: WageHistoryRecord[];
   onAddWageHistory: (wh: WageHistoryRecord) => void;
   dayMultipliers: DbDayMultiplier[];
@@ -4280,7 +4702,7 @@ function SettingsTab({
   onSaved: (msg: string) => void;
   onResetDemoData?: () => void;
 }) {
-  const [section, setSection] = useState<'salary' | 'multipliers' | 'rules' | 'history'>(
+  const [section, setSection] = useState<'salary' | 'multipliers' | 'google' | 'rules' | 'history'>(
     'salary',
   );
   const [editingStaff, setEditingStaff] = useState<UserProfile | null>(null);
@@ -4288,8 +4710,138 @@ function SettingsTab({
   const [bulkStaffModal, setBulkStaffModal] = useState(false);
   const [bulkStaffText, setBulkStaffText] = useState('');
   const [bulkStaffLoading, setBulkStaffLoading] = useState(false);
+  const [googleState, setGoogleState] = useState<GoogleLinkAdminState>({
+    pendingRequests: [],
+    activeLinks: [],
+    histories: [],
+  });
+  const [googleBusy, setGoogleBusy] = useState(false);
+  const [googleError, setGoogleError] = useState('');
+  const [latestIssuedLink, setLatestIssuedLink] = useState<ActivationLinkIssueResult | null>(null);
+  const [copiedLink, setCopiedLink] = useState(false);
 
   const isOwner = activeUser.role === 'owner';
+
+  const refreshGoogleAdminState = useCallback(async () => {
+    try {
+      const next = await fetchGoogleLinkAdminState();
+      setGoogleState(next);
+      setGoogleError('');
+    } catch (err: unknown) {
+      setGoogleError(formatBusinessError(err, 'Không tải được trạng thái liên kết Google'));
+    }
+  }, []);
+
+  useEffect(() => {
+    let mounted = true;
+    void Promise.resolve().then(async () => {
+      if (mounted) await refreshGoogleAdminState();
+    });
+    return () => {
+      mounted = false;
+    };
+  }, [refreshGoogleAdminState]);
+
+  const handleCreateActivationLink = async (profile: UserProfile) => {
+    setGoogleBusy(true);
+    setGoogleError('');
+    setCopiedLink(false);
+    try {
+      const issued = await createStaffActivationLink(profile.id, 24);
+      setLatestIssuedLink(issued);
+      if (navigator.clipboard) {
+        await navigator.clipboard.writeText(issued.activationUrl).catch(() => undefined);
+        setCopiedLink(true);
+      }
+      await refreshGoogleAdminState();
+      onSaved(`Đã tạo link kích hoạt riêng cho ${profile.employeeCode}. Hãy gửi riêng cho đúng người.`);
+    } catch (err: unknown) {
+      setGoogleError(formatBusinessError(err, 'Không tạo được link kích hoạt'));
+    } finally {
+      setGoogleBusy(false);
+    }
+  };
+
+  const handleCancelActivationLink = async (profile: UserProfile) => {
+    setGoogleBusy(true);
+    setGoogleError('');
+    try {
+      await cancelStaffActivationLink(profile.id);
+      if (latestIssuedLink?.profileId === profile.id) {
+        setLatestIssuedLink(null);
+      }
+      await refreshGoogleAdminState();
+      onSaved(`Đã hủy link kích hoạt của ${profile.employeeCode}`);
+    } catch (err: unknown) {
+      setGoogleError(formatBusinessError(err, 'Không hủy được link kích hoạt'));
+    } finally {
+      setGoogleBusy(false);
+    }
+  };
+
+  const handleApproveGoogleRequest = async (requestId: string) => {
+    if (!isOwner) return;
+    setGoogleBusy(true);
+    setGoogleError('');
+    try {
+      await approveGoogleLinkRequest(requestId);
+      if (onReloadStaff) await onReloadStaff();
+      await refreshGoogleAdminState();
+      onSaved('Đã duyệt liên kết Google và mở quyền đăng nhập nhân viên.');
+    } catch (err: unknown) {
+      setGoogleError(formatBusinessError(err, 'Không duyệt được yêu cầu liên kết'));
+    } finally {
+      setGoogleBusy(false);
+    }
+  };
+
+  const handleRejectGoogleRequest = async (requestId: string) => {
+    if (!isOwner) return;
+    setGoogleBusy(true);
+    setGoogleError('');
+    try {
+      await rejectGoogleLinkRequest(requestId);
+      await refreshGoogleAdminState();
+      onSaved('Đã từ chối yêu cầu liên kết Google.');
+    } catch (err: unknown) {
+      setGoogleError(formatBusinessError(err, 'Không từ chối được yêu cầu'));
+    } finally {
+      setGoogleBusy(false);
+    }
+  };
+
+  const handleUnlinkGoogle = async (profile: UserProfile) => {
+    if (!isOwner) return;
+    setGoogleBusy(true);
+    setGoogleError('');
+    try {
+      await unlinkStaffGoogleIdentity(profile.id);
+      if (onReloadStaff) await onReloadStaff();
+      await refreshGoogleAdminState();
+      onSaved(`Đã gỡ Gmail cũ của ${profile.employeeCode}. Có thể tạo link mới khi cần.`);
+    } catch (err: unknown) {
+      setGoogleError(formatBusinessError(err, 'Không gỡ được liên kết Google'));
+    } finally {
+      setGoogleBusy(false);
+    }
+  };
+
+  const handleRevokeStaff = async (profile: UserProfile) => {
+    if (!isOwner) return;
+    setGoogleBusy(true);
+    setGoogleError('');
+    try {
+      await revokeStaffAccess(profile.id);
+      if (onReloadStaff) await onReloadStaff();
+      await refreshGoogleAdminState();
+      onSaved(`Đã thu hồi quyền truy cập của ${profile.employeeCode}.`);
+    } catch (err: unknown) {
+      setGoogleError(formatBusinessError(err, 'Không thu hồi được quyền nhân sự'));
+    } finally {
+      setGoogleBusy(false);
+    }
+  };
+
   const defaultTodayIso = useMemo(() => localDateIso(new Date()), []);
   const [dmDateMode, setDmDateMode] = useState<'single' | 'range'>('single');
   const [dmPickDate, setDmPickDate] = useState(defaultTodayIso);
@@ -4387,6 +4939,7 @@ function SettingsTab({
   const [newRole, setNewRole] = useState<Role>('employee');
   const [newType, setNewType] = useState<PayrollType>('hourly');
   const [newRate, setNewRate] = useState(25000);
+  const [newApprovedManagerEmail, setNewApprovedManagerEmail] = useState('');
 
   const handleSaveStaffEdit = () => {
     if (!editingStaff) return;
@@ -4445,6 +4998,7 @@ function SettingsTab({
           hourlyRate: payrollType === 'hourly' ? rate : 0,
           monthlySalary: payrollType === 'monthly' ? rate : 0,
           effectiveDate: new Date().toISOString().slice(0, 10),
+          authMode: 'google_activation' as const,
         };
       });
 
@@ -4452,6 +5006,7 @@ function SettingsTab({
       const mapped = result.created.map((item) => mapDbProfileToUser(item.profile, settings.storeName));
       onUpdateStaff((prev) => [...prev, ...mapped]);
       const credentials = result.created
+        .filter((item) => Boolean(item.temporaryPassword))
         .map((item) => `${item.employeeCode},${item.temporaryPassword}`)
         .join('\n');
       if (credentials && navigator.clipboard) {
@@ -4459,28 +5014,15 @@ function SettingsTab({
       }
       onSaved(
         result.failed.length
-          ? `Đã tạo ${result.created.length} tài khoản, lỗi ${result.failed.length}. User/pass thành công đã copy.`
-          : `Đã tạo ${result.created.length} tài khoản. Danh sách user/pass đã copy.`,
+          ? `Đã tạo ${result.created.length} hồ sơ, lỗi ${result.failed.length}. Vào Liên kết Google để cấp link kích hoạt.`
+          : `Đã tạo ${result.created.length} hồ sơ (không mật khẩu). Vào Liên kết Google để cấp link kích hoạt.`,
       );
       setBulkStaffModal(false);
       setBulkStaffText('');
     } catch (err: unknown) {
-      onSaved('Lỗi import tài khoản: ' + (err instanceof Error ? err.message : String(err)));
+      onSaved('Lỗi import hồ sơ: ' + (err instanceof Error ? err.message : String(err)));
     } finally {
       setBulkStaffLoading(false);
-    }
-  };
-
-  const handleResetStaffPassword = async (profile: UserProfile) => {
-    try {
-      const result = await resetStaffPassword(profile.employeeCode);
-      const credential = `${result.employeeCode},${result.temporaryPassword}`;
-      if (navigator.clipboard) {
-        await navigator.clipboard.writeText(credential).catch(() => undefined);
-      }
-      onSaved(`Đã reset mật khẩu ${result.employeeCode}. User/pass tạm đã được copy.`);
-    } catch (err: unknown) {
-      onSaved('Lỗi reset mật khẩu: ' + (err instanceof Error ? err.message : String(err)));
     }
   };
 
@@ -4492,7 +5034,7 @@ function SettingsTab({
       employeeCode: newCode.toUpperCase(),
       name: newName,
       initials: newName.slice(0, 2).toUpperCase(),
-      email: `${newCode.toLowerCase()}@meehoa.vn`,
+      email: '',
       phone: '0900000000',
       role: newRole,
       payrollType: newType,
@@ -4501,6 +5043,10 @@ function SettingsTab({
       allowance: 0,
       effectiveDate: new Date().toISOString().slice(0, 10),
       locationName: 'Meehoasg - Bình Thạnh',
+      approvedManagerEmail:
+        newRole === 'admin' && newApprovedManagerEmail.trim()
+          ? newApprovedManagerEmail.trim().toLowerCase()
+          : null,
     };
     if (onAddNewStaff) {
       onAddNewStaff(newMember);
@@ -4511,7 +5057,17 @@ function SettingsTab({
     setAddStaffModal(false);
     setNewName('');
     setNewCode('');
+    setNewApprovedManagerEmail('');
   };
+
+  const activeLinkByProfileId = useMemo(
+    () => new Map(googleState.activeLinks.map((l) => [l.profile_id, l])),
+    [googleState.activeLinks],
+  );
+  const pendingReqByProfileId = useMemo(
+    () => new Map(googleState.pendingRequests.map((r) => [r.profile_id, r])),
+    [googleState.pendingRequests],
+  );
 
   return (
     <>
@@ -4526,6 +5082,25 @@ function SettingsTab({
           }`}
         >
           Hồ sơ lương nhân viên
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setSection('google');
+            void refreshGoogleAdminState();
+          }}
+          className={`flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold transition ${
+            section === 'google'
+              ? 'bg-primary text-primary-foreground shadow-xs'
+              : 'border bg-card text-muted-foreground hover:bg-muted'
+          }`}
+        >
+          <span>Liên kết Google &amp; Kích hoạt</span>
+          {googleState.pendingRequests.length > 0 && (
+            <span className="rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-white">
+              {googleState.pendingRequests.length}
+            </span>
+          )}
         </button>
         <button
           type="button"
@@ -4561,6 +5136,331 @@ function SettingsTab({
           Lịch sử thay đổi lương
         </button>
       </div>
+
+      {section === 'google' && (
+        <div className="space-y-4">
+          <div className="rounded-[24px] border bg-card p-5 shadow-2xs space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="eyebrow">Kích hoạt bằng link riêng · Chủ tiệm duyệt 1 lần</p>
+                <h3 className="mt-1 text-base font-bold text-foreground">
+                  Quản lý liên kết Google &amp; Thu hồi quyền
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={googleBusy}
+                onClick={() => void refreshGoogleAdminState()}
+                className="flex items-center gap-1.5 rounded-xl border bg-background px-3 py-1.5 text-xs font-bold hover:bg-muted disabled:opacity-50"
+              >
+                <RefreshCw className="size-3.5" />
+                Làm mới
+              </button>
+            </div>
+            <p className="text-xs leading-5 text-muted-foreground">
+              Quản lý tạo link ngẫu nhiên dùng 1 lần và tự gửi riêng cho từng nhân viên. Nhân viên mở link chọn Gmail chỉ tạo yêu cầu chờ; Chủ tiệm kiểm đúng người ngoài hệ thống rồi bấm duyệt 1 lần. Chủ tiệm và Quản lý đăng nhập riêng qua Cloudflare Access.
+            </p>
+            {googleError && (
+              <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-800">
+                {googleError}
+              </div>
+            )}
+            {latestIssuedLink && (
+              <div className="rounded-2xl border border-emerald-200 bg-emerald-50/90 p-4 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-bold text-emerald-950">
+                    Link kích hoạt riêng cho {latestIssuedLink.employeeCode} (hết hạn {formatDateTimeVi(latestIssuedLink.expiresAt)})
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setLatestIssuedLink(null)}
+                    aria-label="Đóng khung link"
+                    className="rounded-full p-1 text-emerald-900 hover:bg-emerald-200/60"
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <code className="flex-1 min-w-[200px] truncate rounded-xl border border-emerald-200 bg-white px-3 py-2 text-[11px] font-mono text-emerald-950">
+                    {latestIssuedLink.activationUrl}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (navigator.clipboard) {
+                        void navigator.clipboard.writeText(latestIssuedLink.activationUrl).then(() => {
+                          setCopiedLink(true);
+                        });
+                      }
+                    }}
+                    className="flex items-center gap-1.5 rounded-xl bg-emerald-800 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-900"
+                  >
+                    {copiedLink ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                    {copiedLink ? 'Đã sao chép' : 'Copy link'}
+                  </button>
+                </div>
+                <p className="text-[11px] text-emerald-900">
+                  Gửi riêng cho đúng nhân viên (ứng dụng không tự gửi). Link chỉ dùng 1 lần và không cấp quyền quản lý.
+                </p>
+              </div>
+            )}
+          </div>
+
+          <section className="overflow-hidden rounded-[24px] border bg-card shadow-2xs">
+            <div className="border-b px-5 py-4 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-foreground">
+                  Yêu cầu chờ chủ tiệm xác nhận 1 lần ({googleState.pendingRequests.length})
+                </h3>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  Kiểm tra đúng họ tên, mã nhân viên và Gmail đã xác minh từ Google trước khi bấm duyệt.
+                </p>
+              </div>
+            </div>
+            {googleState.pendingRequests.length === 0 ? (
+              <p className="p-5 text-xs text-muted-foreground">
+                Hiện không có yêu cầu liên kết Google nào đang chờ duyệt.
+              </p>
+            ) : (
+              <div>
+                {googleState.pendingRequests.map((req, idx) => {
+                  const targetName = staffNameById.get(req.profile_id) || req.profile_id;
+                  return (
+                    <div
+                      key={req.id}
+                      className={`flex flex-wrap items-center justify-between gap-3 px-5 py-4 ${
+                        idx ? 'border-t' : ''
+                      }`}
+                    >
+                      <div>
+                        <p className="text-sm font-bold text-foreground">{targetName}</p>
+                        <p className="mt-0.5 text-xs text-emerald-900 font-semibold">
+                          Gmail Google đã xác minh: {req.google_email}
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-muted-foreground">
+                          Gửi lúc {formatDateTimeVi(req.requested_at)}
+                        </p>
+                      </div>
+                      {isOwner ? (
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={googleBusy}
+                            onClick={() => void handleApproveGoogleRequest(req.id)}
+                            className="flex items-center gap-1 rounded-xl bg-emerald-700 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-50"
+                          >
+                            <Check className="size-3.5" />
+                            Duyệt liên kết
+                          </button>
+                          <button
+                            type="button"
+                            disabled={googleBusy}
+                            onClick={() => void handleRejectGoogleRequest(req.id)}
+                            className="flex items-center gap-1 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-bold text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+                          >
+                            <X className="size-3.5" />
+                            Từ chối
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="rounded-xl border bg-muted px-3 py-1.5 text-[11px] font-semibold text-muted-foreground">
+                          Chỉ Chủ tiệm được duyệt
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          <section className="overflow-hidden rounded-[24px] border bg-card shadow-2xs">
+            <div className="border-b px-5 py-4 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-foreground">
+                  Trạng thái Google từng nhân sự ({staff.length})
+                </h3>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  Giữ nguyên UUID, ca làm, bảng lương và lịch sử chấm công khi liên kết hoặc đổi Gmail.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAddStaffModal(true)}
+                className="flex items-center gap-1.5 rounded-xl bg-primary px-3 py-1.5 text-xs font-bold text-primary-foreground shadow-xs hover:opacity-95"
+              >
+                <Plus className="size-3.5" />
+                Thêm nhân viên
+              </button>
+            </div>
+            <div>
+              {staff.map((member, idx) => {
+                const activeLink = activeLinkByProfileId.get(member.id);
+                const pendingReq = pendingReqByProfileId.get(member.id);
+                const isMgrMember = member.role === 'owner' || member.role === 'admin';
+                return (
+                  <div
+                    key={member.id}
+                    className={`flex flex-wrap items-center justify-between gap-3 px-5 py-4 ${
+                      idx ? 'border-t' : ''
+                    }`}
+                  >
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-sm font-bold text-foreground">
+                          {member.name} ({member.employeeCode})
+                        </p>
+                        <span className="rounded-md bg-secondary px-1.5 py-0.5 text-[10px] font-bold uppercase text-primary">
+                          {member.role}
+                        </span>
+                      </div>
+                      {isMgrMember ? (
+                        <p className="mt-1 text-xs text-muted-foreground">
+                          Vào qua cổng quản lý (Cloudflare Access)
+                          {member.approvedManagerEmail
+                            ? ` · Email duyệt: ${member.approvedManagerEmail}`
+                            : ' · Chưa gán email Access'}
+                        </p>
+                      ) : member.googleEmail ? (
+                        <p className="mt-1 text-xs font-semibold text-emerald-800">
+                          Đã liên kết Google: {member.googleEmail}
+                        </p>
+                      ) : pendingReq ? (
+                        <p className="mt-1 text-xs font-semibold text-amber-800">
+                          Đang chờ chủ tiệm duyệt: {pendingReq.google_email}
+                        </p>
+                      ) : activeLink ? (
+                        <p className="mt-1 text-xs font-semibold text-blue-800">
+                          Link kích hoạt đang mở · hết hạn {formatDateTimeVi(activeLink.expires_at)}
+                        </p>
+                      ) : (
+                        <p className="mt-1 text-xs text-muted-foreground">
+                          Chưa liên kết Google · cần cấp link kích hoạt riêng
+                        </p>
+                      )}
+                    </div>
+
+                    {member.role === 'employee' ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {!member.googleEmail && (
+                          <button
+                            type="button"
+                            disabled={googleBusy}
+                            onClick={() => void handleCreateActivationLink(member)}
+                            className="flex items-center gap-1 rounded-xl bg-primary px-3 py-1.5 text-xs font-bold text-primary-foreground hover:opacity-95 disabled:opacity-50"
+                          >
+                            <Link2 className="size-3.5" />
+                            {activeLink ? 'Cấp lại link' : 'Tạo link kích hoạt'}
+                          </button>
+                        )}
+                        {activeLink && (
+                          <button
+                            type="button"
+                            disabled={googleBusy}
+                            onClick={() => void handleCancelActivationLink(member)}
+                            className="flex items-center gap-1 rounded-xl border bg-background px-3 py-1.5 text-xs font-bold hover:bg-muted disabled:opacity-50"
+                          >
+                            <Ban className="size-3.5" />
+                            Hủy link
+                          </button>
+                        )}
+                        {isOwner && member.googleEmail && (
+                          <button
+                            type="button"
+                            disabled={googleBusy}
+                            onClick={() => void handleUnlinkGoogle(member)}
+                            className="flex items-center gap-1 rounded-xl border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-950 hover:bg-amber-100 disabled:opacity-50"
+                          >
+                            <RefreshCw className="size-3.5" />
+                            Đổi Gmail
+                          </button>
+                        )}
+                        {isOwner && (
+                          <button
+                            type="button"
+                            disabled={googleBusy}
+                            onClick={() => {
+                              if (
+                                confirm(
+                                  `Thu hồi quyền và khóa tài khoản của ${member.name} (${member.employeeCode})? Phiên đang mở sẽ bị ngắt ngay lập tức.`,
+                                )
+                              ) {
+                                void handleRevokeStaff(member);
+                              }
+                            }}
+                            className="flex items-center gap-1 rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+                          >
+                            <UserX className="size-3.5" />
+                            Thu hồi quyền
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      isOwner &&
+                      member.role === 'admin' && (
+                        <button
+                          type="button"
+                          disabled={googleBusy}
+                          onClick={() => {
+                            if (
+                              confirm(
+                                `Thu hồi quyền quản lý của ${member.name} (${member.employeeCode})?`,
+                              )
+                            ) {
+                              void handleRevokeStaff(member);
+                            }
+                          }}
+                          className="flex items-center gap-1 rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+                        >
+                          <UserX className="size-3.5" />
+                          Thu hồi admin
+                        </button>
+                      )
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="overflow-hidden rounded-[24px] border bg-card shadow-2xs">
+            <div className="border-b px-5 py-4">
+              <h3 className="text-sm font-bold text-foreground">
+                Lịch sử liên kết &amp; thu hồi Google ({googleState.histories.length})
+              </h3>
+            </div>
+            {googleState.histories.length === 0 ? (
+              <p className="p-5 text-xs text-muted-foreground">Chưa có lịch sử thao tác.</p>
+            ) : (
+              <div>
+                {googleState.histories.slice(0, 20).map((h, idx) => (
+                  <div
+                    key={h.id}
+                    className={`flex flex-wrap items-center justify-between gap-2 px-5 py-3 text-xs ${
+                      idx ? 'border-t' : ''
+                    }`}
+                  >
+                    <div>
+                      <p className="font-bold text-foreground">
+                        {staffNameById.get(h.profile_id) || h.profile_id} ·{' '}
+                        <span className="text-primary">{h.action}</span>
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-muted-foreground">
+                        {h.old_google_email ? `${h.old_google_email} → ` : ''}
+                        {h.new_google_email || (h.old_google_email ? 'đã gỡ' : '')}
+                        {h.reason ? ` · ${h.reason}` : ''}
+                      </p>
+                    </div>
+                    <span className="text-[11px] font-semibold text-muted-foreground">
+                      {formatDateTimeVi(h.created_at)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
 
       {section === 'salary' && (
         <>
@@ -5254,11 +6154,14 @@ function SettingsTab({
             <div className="mt-5 grid gap-2 sm:grid-cols-2">
               <button
                 type="button"
-                onClick={() => void handleResetStaffPassword(editingStaff)}
+                onClick={() => {
+                  setEditingStaff(null);
+                  setSection('google');
+                }}
                 className="flex w-full items-center justify-center gap-2 rounded-xl border bg-background px-4 py-3 text-xs font-bold hover:bg-muted"
               >
-                <Lock className="size-4" />
-                Reset mật khẩu
+                <Link2 className="size-4" />
+                Quản lý liên kết Google
               </button>
               <button
                 type="button"
@@ -5284,7 +6187,7 @@ function SettingsTab({
           <section className="w-full max-w-lg rounded-t-[28px] bg-card p-6 shadow-2xl sm:rounded-[28px]">
             <div className="flex items-start justify-between">
               <div>
-                <p className="eyebrow">Tạo tài khoản hàng loạt</p>
+                <p className="eyebrow">Tạo hồ sơ hàng loạt</p>
                 <h2 className="mt-1 text-xl font-bold">Import nhân viên từ CSV</h2>
               </div>
               <button type="button" onClick={() => setBulkStaffModal(false)} className="grid size-9 place-items-center rounded-full bg-muted">
@@ -5292,7 +6195,7 @@ function SettingsTab({
               </button>
             </div>
             <p className="mt-3 text-xs leading-5 text-muted-foreground">
-              Mỗi dòng: Mã NV, Họ tên, role, loại lương, mức lương. Ví dụ: NV02, Nga, employee, hourly, 25000
+              Mỗi dòng: Mã NV, Họ tên, role, loại lương, mức lương. Tạo hồ sơ không mật khẩu — sau khi tạo, cấp link kích hoạt riêng cho từng nhân viên. Ví dụ: NV02, Nga, employee, hourly, 25000
             </p>
             <textarea
               rows={8}
@@ -5308,7 +6211,7 @@ function SettingsTab({
               className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-primary px-4 py-3 text-xs font-bold text-primary-foreground disabled:opacity-50"
             >
               <Users className="size-4" />
-              {bulkStaffLoading ? 'Đang tạo tài khoản...' : 'Tạo toàn bộ & copy user/pass'}
+              {bulkStaffLoading ? 'Đang tạo hồ sơ...' : 'Tạo toàn bộ hồ sơ (không mật khẩu)'}
             </button>
           </section>
         </div>
@@ -5342,6 +6245,10 @@ function SettingsTab({
             </div>
 
             <form onSubmit={handleAddNewStaff} className="mt-4 space-y-3">
+              <p className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-[11px] leading-4 text-emerald-950">
+                Hồ sơ tạo mới không cần mật khẩu. Với nhân viên, tạo xong hãy bấm <strong>Tạo link kích hoạt</strong> gửi riêng cho đúng người.
+              </p>
+
               <label className="block text-xs font-bold text-muted-foreground">
                 <span>Họ tên nhân viên</span>
                 <input
@@ -5375,7 +6282,7 @@ function SettingsTab({
                     className="mt-1 h-11 w-full rounded-xl border bg-background px-3 text-xs font-bold"
                   >
                     <option value="employee">Nhân viên</option>
-                    <option value="admin">Quản lý (Admin)</option>
+                    {isOwner && <option value="admin">Quản lý (Admin)</option>}
                   </select>
                 </label>
                 <label className="block text-xs font-bold text-muted-foreground">
@@ -5390,6 +6297,19 @@ function SettingsTab({
                   </select>
                 </label>
               </div>
+
+              {isOwner && newRole === 'admin' && (
+                <label className="block text-xs font-bold text-muted-foreground">
+                  <span>Email Google quản lý (Cloudflare Access)</span>
+                  <input
+                    type="email"
+                    value={newApprovedManagerEmail}
+                    onChange={(e) => setNewApprovedManagerEmail(e.target.value)}
+                    placeholder="admin@gmail.com"
+                    className="mt-1 h-11 w-full rounded-xl border bg-background px-3 text-sm font-bold"
+                  />
+                </label>
+              )}
 
               <label className="block text-xs font-bold text-muted-foreground">
                 <span>
@@ -5408,7 +6328,7 @@ function SettingsTab({
                 className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-primary px-4 py-3 text-xs font-bold text-primary-foreground shadow-xs hover:opacity-95"
               >
                 <Plus className="size-4" />
-                Tạo tài khoản + hồ sơ
+                Tạo hồ sơ nhân sự
               </button>
             </form>
           </section>
@@ -5457,8 +6377,16 @@ function ProfileTab({
 
         <div className="mt-6 space-y-2 border-t pt-4 text-xs">
           <div className="flex justify-between py-2 border-b">
-            <span className="text-muted-foreground">Tài khoản đăng nhập:</span>
+            <span className="text-muted-foreground">Mã hồ sơ:</span>
             <span className="font-bold">{user.employeeCode}</span>
+          </div>
+          <div className="flex justify-between py-2 border-b">
+            <span className="text-muted-foreground">Xác thực Google:</span>
+            <span className="font-bold text-emerald-800">
+              {user.role === 'employee'
+                ? user.googleEmail || 'Chưa liên kết Google'
+                : user.approvedManagerEmail || 'Cloudflare Access'}
+            </span>
           </div>
           <div className="flex justify-between py-2 border-b">
             <span className="text-muted-foreground">Số điện thoại:</span>

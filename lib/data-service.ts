@@ -1,6 +1,15 @@
 /// <reference types="vite/client" />
 
 import { supabase, hasSupabase } from './supabase';
+import {
+  buildGoogleOAuthAuthorizeUrl,
+  computeCodeChallengeS256,
+  consumeGoogleOAuthTransaction,
+  currentOAuthRedirectUri,
+  generateRandomUrlToken,
+  saveGoogleOAuthTransaction,
+  setPendingActivationToken,
+} from './google-oauth';
 import { selectAttendanceDashboard } from './time-engine';
 import type { DbWageHistoryRow, MockAcceptanceAdapter } from './mock-acceptance-store';
 
@@ -24,6 +33,10 @@ export interface DbProfile {
   monthly_salary: number | null;
   effective_date: string | null;
   location_id: string | null;
+  google_sub?: string | null;
+  google_email?: string | null;
+  google_linked_at?: string | null;
+  approved_manager_email?: string | null;
 }
 
 export interface DbLocation {
@@ -297,13 +310,91 @@ export interface ProvisionStaffInput {
   effectiveDate: string;
   phone?: string;
   password?: string;
+  authMode?: 'google_activation' | 'legacy_password';
+  approvedManagerEmail?: string;
 }
 
 export interface ProvisionStaffResult {
   profile: DbProfile;
   employeeCode: string;
-  temporaryPassword: string;
+  temporaryPassword?: string;
 }
+
+export interface GoogleAuthConfig {
+  googleClientId: string | null;
+  googleAuthEnabled: boolean;
+}
+
+export interface ActivationLinkIssueResult {
+  linkId: string;
+  profileId: string;
+  employeeCode: string | null;
+  expiresAt: string;
+  activationUrl: string;
+}
+
+export interface ActiveActivationLinkItem {
+  id: string;
+  profile_id: string;
+  status: string;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface PendingGoogleLinkItem {
+  id: string;
+  organization_id: string;
+  profile_id: string;
+  activation_link_id: string;
+  google_sub: string;
+  google_email: string;
+  google_name: string | null;
+  status: 'pending' | 'approved' | 'rejected' | 'cancelled';
+  requested_at: string;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  review_note: string | null;
+}
+
+export interface GoogleIdentityHistoryItem {
+  id: string;
+  organization_id: string;
+  profile_id: string;
+  action:
+    | 'link_created'
+    | 'link_cancelled'
+    | 'link_claimed'
+    | 'link_approved'
+    | 'link_rejected'
+    | 'google_unlinked'
+    | 'staff_revoked';
+  old_google_sub: string | null;
+  new_google_sub: string | null;
+  old_google_email: string | null;
+  new_google_email: string | null;
+  actor_id: string | null;
+  reason: string | null;
+  created_at: string;
+}
+
+export interface GoogleLinkAdminState {
+  pendingRequests: PendingGoogleLinkItem[];
+  activeLinks: ActiveActivationLinkItem[];
+  histories: GoogleIdentityHistoryItem[];
+}
+
+export interface MockGoogleTestAccount {
+  id: string;
+  label: string;
+  email: string;
+  sub: string;
+  description: string;
+  portalHint: 'employee' | 'manager';
+}
+
+export type GoogleOAuthCallbackResult =
+  | { kind: 'logged_in'; data: unknown }
+  | { kind: 'pending_approval'; googleEmail: string };
 
 let injectedMockAdapter: MockAcceptanceAdapter | null = null;
 let cachedDevAdapter: MockAcceptanceAdapter | null = null;
@@ -538,6 +629,214 @@ export async function signOut() {
   await supabase.auth.signOut();
 }
 
+async function extractInvokeErrorMessage(error: unknown, fallback: string): Promise<string> {
+  const errCtx = (error as { context?: Response } | null)?.context;
+  if (errCtx && typeof errCtx.clone === 'function') {
+    const payload = (await errCtx
+      .clone()
+      .json()
+      .catch(() => null)) as { error?: string } | null;
+    if (payload?.error) return payload.error;
+  }
+  if (error instanceof Error && error.message) return error.message;
+  return fallback;
+}
+
+export async function fetchGoogleAuthConfig(): Promise<GoogleAuthConfig> {
+  const mock = await getMockAdapter();
+  if (mock) {
+    return { googleClientId: 'mock-google-client-id', googleAuthEnabled: true };
+  }
+  if (!hasSupabase) {
+    return { googleClientId: null, googleAuthEnabled: false };
+  }
+  const supabaseUrl = (import.meta.env?.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  const publishableKey =
+    (import.meta.env?.VITE_SUPABASE_ANON_KEY || import.meta.env?.VITE_SUPABASE_PUBLISHABLE_KEY || '').trim();
+  if (!supabaseUrl || !publishableKey) {
+    return { googleClientId: null, googleAuthEnabled: false };
+  }
+  try {
+    const res = await fetch(`${supabaseUrl}/functions/v1/google-auth?action=config`, {
+      method: 'GET',
+      headers: { apikey: publishableKey },
+    });
+    if (!res.ok) return { googleClientId: null, googleAuthEnabled: false };
+    const data = (await res.json()) as Partial<GoogleAuthConfig>;
+    return {
+      googleClientId: typeof data.googleClientId === 'string' ? data.googleClientId : null,
+      googleAuthEnabled: Boolean(data.googleAuthEnabled && data.googleClientId),
+    };
+  } catch {
+    return { googleClientId: null, googleAuthEnabled: false };
+  }
+}
+
+export async function startGoogleOAuthFlow(input: {
+  mode: 'claim_activation' | 'employee_google_login';
+  activationToken?: string;
+}): Promise<void> {
+  if (isMockAcceptanceEnabled()) {
+    throw new Error('MOCK_USE_TEST_IDENTITY_PICKER');
+  }
+  if (!hasSupabase || typeof window === 'undefined') {
+    throw new Error('GOOGLE_OAUTH_NOT_CONFIGURED');
+  }
+  const config = await fetchGoogleAuthConfig();
+  if (!config.googleAuthEnabled || !config.googleClientId) {
+    throw new Error('GOOGLE_OAUTH_NOT_CONFIGURED');
+  }
+  if (input.mode === 'claim_activation' && !input.activationToken?.trim()) {
+    throw new Error('ACTIVATION_LINK_INVALID_OR_EXPIRED');
+  }
+
+  const state = generateRandomUrlToken(24);
+  const codeVerifier = generateRandomUrlToken(48);
+  const nonce = generateRandomUrlToken(24);
+  const redirectUri = currentOAuthRedirectUri();
+  const codeChallenge = await computeCodeChallengeS256(codeVerifier);
+
+  saveGoogleOAuthTransaction({
+    state,
+    codeVerifier,
+    nonce,
+    redirectUri,
+    mode: input.mode,
+    ...(input.activationToken ? { activationToken: input.activationToken.trim() } : {}),
+    createdAtMs: Date.now(),
+  });
+
+  const authorizeUrl = buildGoogleOAuthAuthorizeUrl({
+    clientId: config.googleClientId,
+    redirectUri,
+    state,
+    codeChallenge,
+    nonce,
+    prompt: 'select_account',
+  });
+  window.location.assign(authorizeUrl);
+}
+
+export async function completeGoogleOAuthCallback(params: {
+  code: string;
+  state: string;
+}): Promise<GoogleOAuthCallbackResult> {
+  if (!hasSupabase || !supabase) {
+    throw new Error('Supabase chưa được cấu hình');
+  }
+
+  const tx = consumeGoogleOAuthTransaction(params.state);
+  if (!tx) {
+    throw new Error('GOOGLE_OAUTH_STATE_EXPIRED');
+  }
+
+  const { data, error } = await supabase.functions.invoke('google-auth', {
+    body: {
+      mode: tx.mode,
+      code: params.code,
+      codeVerifier: tx.codeVerifier,
+      redirectUri: tx.redirectUri,
+      nonce: tx.nonce,
+      ...(tx.mode === 'claim_activation' ? { activationToken: tx.activationToken } : {}),
+      portal: isEmployeePortalMode() ? 'employee' : 'manager',
+    },
+  });
+
+  if (error) {
+    throw new Error(await extractInvokeErrorMessage(error, 'GOOGLE_VERIFICATION_FAILED'));
+  }
+
+  if (tx.mode === 'claim_activation') {
+    if (data?.status === 'PENDING_OWNER_APPROVAL') {
+      setPendingActivationToken(null);
+      return {
+        kind: 'pending_approval',
+        googleEmail: String(data.googleEmail || ''),
+      };
+    }
+    throw new Error(String(data?.error || 'ACTIVATION_CLAIM_FAILED'));
+  }
+
+  if (!data?.access_token || !data?.refresh_token) {
+    throw new Error(String(data?.error || 'GOOGLE_ACCOUNT_NOT_APPROVED'));
+  }
+
+  const { data: sessionData, error: sessionErr } = await supabase.auth.setSession({
+    access_token: data.access_token,
+    refresh_token: data.refresh_token,
+  });
+  if (sessionErr) throw sessionErr;
+  return { kind: 'logged_in', data: sessionData };
+}
+
+export async function signInManagerWithAccess(): Promise<unknown> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.signInGoogle('owner.meehoa.mock@gmail.com', 'manager');
+  if (!hasSupabase || !supabase) {
+    throw new Error('Supabase chưa được cấu hình');
+  }
+  if (isEmployeePortalMode()) {
+    throw new Error('MANAGER_PORTAL_REQUIRED');
+  }
+
+  const res = await fetch('/api/manager-google-session', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ portal: 'manager' }),
+  });
+  const payload = (await res.json().catch(() => null)) as {
+    access_token?: string;
+    refresh_token?: string;
+    error?: string;
+  } | null;
+
+  if (!res.ok || !payload?.access_token || !payload?.refresh_token) {
+    throw new Error(payload?.error || 'MANAGER_ACCESS_REQUIRED');
+  }
+
+  const { data, error } = await supabase.auth.setSession({
+    access_token: payload.access_token,
+    refresh_token: payload.refresh_token,
+  });
+  if (error) throw error;
+  return data;
+}
+
+export async function listMockGoogleTestAccounts(): Promise<MockGoogleTestAccount[]> {
+  const mock = await getMockAdapter();
+  if (!mock) return [];
+  return mock.listGoogleTestAccounts();
+}
+
+export async function validateMockActivationTokenStatus(
+  activationToken: string,
+): Promise<{ valid: boolean; reason?: string }> {
+  const mock = await getMockAdapter();
+  if (!mock) return { valid: true };
+  return mock.validateActivationToken(activationToken);
+}
+
+export async function claimMockActivationWithGoogle(
+  activationToken: string,
+  mockEmail: string,
+): Promise<{ status: 'PENDING_OWNER_APPROVAL'; googleEmail: string }> {
+  const mock = await getMockAdapter();
+  if (!mock) throw new Error('MOCK_DISABLED');
+  const res = mock.claimActivation(activationToken, mockEmail);
+  setPendingActivationToken(null);
+  return res;
+}
+
+export async function signInMockGoogleAccount(
+  mockEmail: string,
+  portal: 'employee' | 'manager',
+) {
+  const mock = await getMockAdapter();
+  if (!mock) throw new Error('MOCK_DISABLED');
+  return mock.signInGoogle(mockEmail, portal);
+}
+
 // Profiles
 export async function fetchProfile(userId: string): Promise<DbProfile | null> {
   const mock = await getMockAdapter();
@@ -638,20 +937,31 @@ export async function updateStaffProfile(
   return result;
 }
 
+async function invokeAdminStaffAction<T>(body: Record<string, unknown>, fallbackMsg: string): Promise<T> {
+  if (!hasSupabase || !supabase) throw new Error('Supabase client unavailable');
+  const { data, error } = await supabase.functions.invoke('admin-staff', { body });
+  if (error) {
+    throw new Error(await extractInvokeErrorMessage(error, fallbackMsg));
+  }
+  if (data && typeof data === 'object' && 'error' in data && data.error) {
+    throw new Error(String((data as { error: unknown }).error));
+  }
+  return data as T;
+}
+
 export async function provisionStaff(
   staff: ProvisionStaffInput,
 ): Promise<ProvisionStaffResult> {
   const mock = await getMockAdapter();
   if (mock) return mock.provisionStaff(staff);
-  if (!hasSupabase || !supabase) throw new Error('Supabase client unavailable');
-  const { data, error } = await supabase.functions.invoke('admin-staff', {
-    body: { action: 'create', staff },
-  });
-  if (error) throw error;
-  if (!data?.profile || !data?.temporaryPassword) {
-    throw new Error(data?.error || 'Không tạo được tài khoản nhân viên');
+  const data = await invokeAdminStaffAction<ProvisionStaffResult>(
+    { action: 'create', staff },
+    'Không tạo được tài khoản nhân viên',
+  );
+  if (!data?.profile) {
+    throw new Error('Không tạo được tài khoản nhân viên');
   }
-  return data as ProvisionStaffResult;
+  return data;
 }
 
 export async function bulkProvisionStaff(
@@ -676,11 +986,10 @@ export async function bulkProvisionStaff(
     }
     return { created, failed };
   }
-  if (!hasSupabase || !supabase) throw new Error('Supabase client unavailable');
-  const { data, error } = await supabase.functions.invoke('admin-staff', {
-    body: { action: 'bulk_create', staff },
-  });
-  if (error) throw error;
+  const data = await invokeAdminStaffAction<{
+    created: ProvisionStaffResult[];
+    failed: Array<{ employeeCode: string; error: string }>;
+  }>({ action: 'bulk_create', staff }, 'Không nhận được kết quả tạo tài khoản hàng loạt');
   if (!data) throw new Error('Không nhận được kết quả tạo tài khoản hàng loạt');
   return data;
 }
@@ -688,13 +997,95 @@ export async function bulkProvisionStaff(
 export async function resetStaffPassword(employeeCode: string) {
   const mock = await getMockAdapter();
   if (mock) return mock.resetStaffPassword(employeeCode);
-  if (!hasSupabase || !supabase) throw new Error('Supabase client unavailable');
-  const { data, error } = await supabase.functions.invoke('admin-staff', {
-    body: { action: 'reset_password', employeeCode },
-  });
-  if (error) throw error;
-  if (!data?.temporaryPassword) throw new Error(data?.error || 'Không reset được mật khẩu');
-  return data as { employeeCode: string; temporaryPassword: string };
+  const data = await invokeAdminStaffAction<{ employeeCode: string; temporaryPassword: string }>(
+    { action: 'reset_password', employeeCode },
+    'Không reset được mật khẩu',
+  );
+  if (!data?.temporaryPassword) throw new Error('Không reset được mật khẩu');
+  return data;
+}
+
+export async function fetchGoogleLinkAdminState(): Promise<GoogleLinkAdminState> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.fetchGoogleLinkAdminState();
+  return invokeAdminStaffAction<GoogleLinkAdminState>(
+    { action: 'list_google_link_status' },
+    'Không tải được trạng thái liên kết Google',
+  );
+}
+
+export async function createStaffActivationLink(
+  profileId: string,
+  expiresInHours = 24,
+): Promise<ActivationLinkIssueResult> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.createActivationLink(profileId, expiresInHours);
+  return invokeAdminStaffAction<ActivationLinkIssueResult>(
+    { action: 'create_activation_link', profileId, expiresInHours },
+    'Không tạo được link kích hoạt',
+  );
+}
+
+export async function cancelStaffActivationLink(
+  profileId: string,
+): Promise<{ profileId: string; cancelledCount: number }> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.cancelActivationLink(profileId);
+  return invokeAdminStaffAction<{ profileId: string; cancelledCount: number }>(
+    { action: 'cancel_activation_link', profileId },
+    'Không hủy được link kích hoạt',
+  );
+}
+
+export async function approveGoogleLinkRequest(
+  requestId: string,
+  note?: string,
+): Promise<DbProfile> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.approveGoogleLinkRequest(requestId, note);
+  const res = await invokeAdminStaffAction<{ profile: DbProfile }>(
+    { action: 'approve_google_link', requestId, ...(note ? { note } : {}) },
+    'Không duyệt được liên kết Google',
+  );
+  return res.profile;
+}
+
+export async function rejectGoogleLinkRequest(requestId: string, note?: string): Promise<void> {
+  const mock = await getMockAdapter();
+  if (mock) {
+    mock.rejectGoogleLinkRequest(requestId, note);
+    return;
+  }
+  await invokeAdminStaffAction(
+    { action: 'reject_google_link', requestId, ...(note ? { note } : {}) },
+    'Không từ chối được yêu cầu liên kết Google',
+  );
+}
+
+export async function unlinkStaffGoogleIdentity(
+  profileId: string,
+  reason?: string,
+): Promise<DbProfile> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.unlinkGoogleIdentity(profileId, reason);
+  const res = await invokeAdminStaffAction<{ profile: DbProfile }>(
+    { action: 'unlink_google_for_rebind', profileId, ...(reason ? { reason } : {}) },
+    'Không gỡ được liên kết Google cũ',
+  );
+  return res.profile;
+}
+
+export async function revokeStaffAccess(
+  profileId: string,
+  reason?: string,
+): Promise<DbProfile> {
+  const mock = await getMockAdapter();
+  if (mock) return mock.revokeStaffAccess(profileId, reason);
+  const res = await invokeAdminStaffAction<{ profile: DbProfile }>(
+    { action: 'revoke_staff_access', profileId, ...(reason ? { reason } : {}) },
+    'Không thu hồi được quyền nhân sự',
+  );
+  return res.profile;
 }
 
 // Locations & Settings
