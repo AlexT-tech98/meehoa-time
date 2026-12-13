@@ -144,10 +144,11 @@ Deno.serve(async (req: Request) => {
     .single();
   if (actorError || !actor || !actor.active) return json({ error: 'PROFILE_NOT_ACTIVE' }, 403);
   if (!['owner', 'admin'].includes(actor.role)) return json({ error: 'MANAGER_REQUIRED' }, 403);
+  const activeActor: AdminGoogleActor = actor as AdminGoogleActor;
 
   const accessCheck = await verifyManagerGrantForSession(
     authorization,
-    actor,
+    activeActor,
     async (sessionId, userId) => {
       const { data: grant, error: grantError } = await admin
         .from('manager_access_grants')
@@ -173,7 +174,7 @@ Deno.serve(async (req: Request) => {
   const { data: location } = await admin
     .from('locations')
     .select('id')
-    .eq('organization_id', actor.organization_id)
+    .eq('organization_id', activeActor.organization_id)
     .eq('active', true)
     .limit(1)
     .maybeSingle();
@@ -182,7 +183,7 @@ Deno.serve(async (req: Request) => {
     const employeeCode = normalizeEmployeeCode(staff.employeeCode || '');
     if (!employeeCode || !staff.fullName?.trim()) throw new Error('INVALID_EMPLOYEE_DATA');
     if (!['admin', 'employee'].includes(staff.role)) throw new Error('INVALID_ROLE');
-    if (staff.role === 'admin' && actor.role !== 'owner') {
+    if (staff.role === 'admin' && activeActor.role !== 'owner') {
       throw new Error('OWNER_REQUIRED_TO_CREATE_ADMIN');
     }
     if (!['hourly', 'monthly'].includes(staff.payrollType)) throw new Error('INVALID_PAYROLL_TYPE');
@@ -190,7 +191,7 @@ Deno.serve(async (req: Request) => {
     const { data: existing } = await admin
       .from('profiles')
       .select('id')
-      .eq('organization_id', actor.organization_id)
+      .eq('organization_id', activeActor.organization_id)
       .eq('employee_code', employeeCode)
       .maybeSingle();
     if (existing) throw new Error('EMPLOYEE_CODE_ALREADY_EXISTS');
@@ -223,7 +224,7 @@ Deno.serve(async (req: Request) => {
       email_confirm: true,
       ban_duration: staff.role === 'employee' && usePasswordlessActivation ? '876000h' : 'none',
       app_metadata: {
-        organization_id: actor.organization_id,
+        organization_id: activeActor.organization_id,
         employee_code: employeeCode,
         role: staff.role,
       },
@@ -235,7 +236,7 @@ Deno.serve(async (req: Request) => {
 
     const profilePayload = {
       id: createdUser.user.id,
-      organization_id: actor.organization_id,
+      organization_id: activeActor.organization_id,
       employee_code: employeeCode,
       full_name: staff.fullName.trim(),
       email,
@@ -262,19 +263,19 @@ Deno.serve(async (req: Request) => {
     }
 
     await admin.from('wage_histories').insert({
-      organization_id: actor.organization_id,
+      organization_id: activeActor.organization_id,
       employee_id: profile.id,
       payroll_type: profile.payroll_type,
       hourly_rate: profile.hourly_rate,
       monthly_salary: profile.monthly_salary,
       effective_date: profile.effective_date,
       note: 'Khởi tạo tài khoản nhân viên',
-      created_by: actor.id,
+      created_by: activeActor.id,
     });
 
     await admin.from('audit_logs').insert({
-      organization_id: actor.organization_id,
-      actor_id: actor.id,
+      organization_id: activeActor.organization_id,
+      actor_id: activeActor.id,
       action: 'provision_staff',
       entity_type: 'profiles',
       entity_id: profile.id,
@@ -317,7 +318,7 @@ Deno.serve(async (req: Request) => {
     const action = typeof body.action === 'string' ? body.action.trim() : '';
 
     if (GOOGLE_LINK_ACTIONS.has(action)) {
-      const result = await handleGoogleLinkAction(actor as AdminGoogleActor, body, {
+      const result = await handleGoogleLinkAction(activeActor, body, {
         sha256Hex,
         employeePortalOrigin: resolveEmployeePortalOrigin(),
 
@@ -579,11 +580,11 @@ Deno.serve(async (req: Request) => {
       const { data: profile, error: profileError } = await admin
         .from('profiles')
         .select('id, employee_code, role')
-        .eq('organization_id', actor.organization_id)
+        .eq('organization_id', activeActor.organization_id)
         .eq('employee_code', employeeCode)
         .single();
       if (profileError || !profile) return json({ error: 'EMPLOYEE_NOT_FOUND' }, 404);
-      if (['owner', 'admin'].includes(profile.role) && actor.role !== 'owner') {
+      if (['owner', 'admin'].includes(profile.role) && activeActor.role !== 'owner') {
         return json({ error: 'OWNER_REQUIRED_FOR_PRIVILEGED_RESET' }, 403);
       }
 
@@ -594,8 +595,8 @@ Deno.serve(async (req: Request) => {
       if (resetError) throw resetError;
 
       await admin.from('audit_logs').insert({
-        organization_id: actor.organization_id,
-        actor_id: actor.id,
+        organization_id: activeActor.organization_id,
+        actor_id: activeActor.id,
         action: 'reset_staff_password',
         entity_type: 'profiles',
         entity_id: profile.id,

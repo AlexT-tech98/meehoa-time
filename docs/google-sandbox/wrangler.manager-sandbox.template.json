@@ -1,0 +1,27 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "meehoa-time-google-mgr-test",
+  "main": "../../workers/manager-portal/src/index.mjs",
+  "compatibility_date": "2026-12-13",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "vars": {
+    "SUPABASE_URL": "<SANDBOX_SUPABASE_URL>",
+    "SUPABASE_PUBLISHABLE_KEY": "<SANDBOX_SUPABASE_PUBLISHABLE_KEY>",
+    "CF_ACCESS_ISSUER": "https://ancient-frost-e7e5.cloudflareaccess.com",
+    "CF_ACCESS_AUD": "<SANDBOX_CF_ACCESS_AUD>"
+  },
+  "assets": {
+    "directory": "../../dist_static",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": [
+      "/api/*"
+    ]
+  }
+}

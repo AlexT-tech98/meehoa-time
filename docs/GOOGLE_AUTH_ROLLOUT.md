@@ -34,6 +34,7 @@
 
 ## 2. Những bước anh cần chuẩn bị/xác nhận khi nối Google thật (môi trường thử riêng)
 
+> Tài liệu chuẩn bị chi tiết, mẫu Wrangler không bí mật, SQL dữ liệu giả có guard an toàn và checklist thử chuyển trình duyệt trên iPhone thật nằm tại [IPHONE_GOOGLE_SANDBOX_CHECKLIST.md](file:///Users/heymac/Downloads/Mee%20Ch%E1%BA%A5m%20C%C3%B4ng/docs/google-sandbox/IPHONE_GOOGLE_SANDBOX_CHECKLIST.md), [seed-synthetic-sandbox.sql](file:///Users/heymac/Downloads/Mee%20Ch%E1%BA%A5m%20C%C3%B4ng/docs/google-sandbox/seed-synthetic-sandbox.sql), [wrangler.employee-sandbox.template.json](file:///Users/heymac/Downloads/Mee%20Ch%E1%BA%A5m%20C%C3%B4ng/docs/google-sandbox/wrangler.employee-sandbox.template.json) và [wrangler.manager-sandbox.template.json](file:///Users/heymac/Downloads/Mee%20Ch%E1%BA%A5m%20C%C3%B4ng/docs/google-sandbox/wrangler.manager-sandbox.template.json).
 > Thực hiện trên một **dự án Supabase sandbox riêng** và **Access App thử riêng** trước — **không** đụng `kuawjxyzmbdnrrzbadob`, `chamcong.meehoasg.com` hay cổng quản lý đang dùng.
 
 1. **Google Cloud Console (chọn dự án Google riêng cho MEEHOA TIME):**
