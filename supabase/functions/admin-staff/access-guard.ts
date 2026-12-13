@@ -54,6 +54,7 @@ export async function verifyManagerGrantForSession(
   authorizationHeader: string | null,
   actor: ManagerActorContext | null,
   lookupGrant: (sessionId: string, userId: string) => Promise<ManagerGrantRecord | null>,
+  isSessionActive: (sessionId: string, userId: string) => Promise<boolean>,
   nowMs: number = Date.now(),
 ): Promise<ManagerGrantVerifyResult> {
   if (!actor || !actor.active) {
@@ -75,6 +76,11 @@ export async function verifyManagerGrantForSession(
 
   const expMs = Date.parse(grant.cf_access_exp);
   if (!Number.isFinite(expMs) || expMs <= nowMs) {
+    return { ok: false, status: 403, error: 'MANAGER_ACCESS_REQUIRED' };
+  }
+
+  const sessionActive = await isSessionActive(sessionId, actor.id);
+  if (!sessionActive) {
     return { ok: false, status: 403, error: 'MANAGER_ACCESS_REQUIRED' };
   }
 

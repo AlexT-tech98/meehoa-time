@@ -275,6 +275,7 @@ describe('Server-Side Manager Access Enforcement', () => {
       `Bearer ${body.access_token}`,
       { id: FAKE_PROFILES.NVFAKE01.id, role: FAKE_PROFILES.NVFAKE01.role, active: true },
       async (sessionId, userId) => harness.getGrantRecord(sessionId, userId),
+      async () => true,
     );
     expect(adminCheck).toEqual({ ok: false, status: 403, error: 'MANAGER_REQUIRED' });
   });
@@ -439,7 +440,7 @@ describe('Server-Side Manager Access Enforcement', () => {
     expect(upstreamCalled).toBe(false);
   });
 
-  it('Case 2d: admin-staff rejects direct-auth owner session without active manager_access_grants', async () => {
+  it('Case 2d: admin-staff rejects direct-auth, revoked, expired-grant, and ended-Supabase-session tokens', async () => {
     const sessionWithoutGrant = crypto.randomUUID();
     const directAuthBearer = `Bearer ${makeFakeSupabaseJwt(FAKE_PROFILES.QLFAKE01.id, sessionWithoutGrant)}`;
 
@@ -447,6 +448,7 @@ describe('Server-Side Manager Access Enforcement', () => {
       directAuthBearer,
       { id: FAKE_PROFILES.QLFAKE01.id, role: 'owner', active: true },
       async () => null,
+      async () => true,
     );
     expect(missingResult).toEqual({ ok: false, status: 403, error: 'MANAGER_ACCESS_REQUIRED' });
 
@@ -459,6 +461,7 @@ describe('Server-Side Manager Access Enforcement', () => {
         cf_access_exp: new Date(Date.now() + 60_000).toISOString(),
         revoked_at: new Date().toISOString(),
       }),
+      async () => true,
     );
     expect(revokedResult).toEqual({ ok: false, status: 403, error: 'MANAGER_ACCESS_REQUIRED' });
 
@@ -471,8 +474,35 @@ describe('Server-Side Manager Access Enforcement', () => {
         cf_access_exp: new Date(Date.now() - 10_000).toISOString(),
         revoked_at: null,
       }),
+      async () => true,
     );
     expect(expiredResult).toEqual({ ok: false, status: 403, error: 'MANAGER_ACCESS_REQUIRED' });
+
+    const endedSessionResult = await verifyManagerGrantForSession(
+      directAuthBearer,
+      { id: FAKE_PROFILES.QLFAKE01.id, role: 'owner', active: true },
+      async () => ({
+        session_id: sessionWithoutGrant,
+        user_id: FAKE_PROFILES.QLFAKE01.id,
+        cf_access_exp: new Date(Date.now() + 60_000).toISOString(),
+        revoked_at: null,
+      }),
+      async () => false,
+    );
+    expect(endedSessionResult).toEqual({ ok: false, status: 403, error: 'MANAGER_ACCESS_REQUIRED' });
+
+    const activeSessionResult = await verifyManagerGrantForSession(
+      directAuthBearer,
+      { id: FAKE_PROFILES.QLFAKE01.id, role: 'owner', active: true },
+      async () => ({
+        session_id: sessionWithoutGrant,
+        user_id: FAKE_PROFILES.QLFAKE01.id,
+        cf_access_exp: new Date(Date.now() + 60_000).toISOString(),
+        revoked_at: null,
+      }),
+      async () => true,
+    );
+    expect(activeSessionResult).toEqual({ ok: true, sessionId: sessionWithoutGrant });
   });
 
   it('Case 3: valid Cloudflare Access proof lets owner & admin log in via proxy and pass admin-staff grant check', async () => {
@@ -538,6 +568,7 @@ describe('Server-Side Manager Access Enforcement', () => {
         `Bearer ${loginBody.access_token}`,
         { id: profile.id, role: profile.role, active: true },
         async (sid, uid) => harness.getGrantRecord(sid, uid),
+        async () => true,
       );
       expect(staffGuardResult).toEqual({ ok: true, sessionId });
     }
