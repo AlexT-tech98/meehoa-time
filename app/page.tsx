@@ -43,8 +43,10 @@ import {
   splitShiftByVnDate,
 } from '@/lib/time-engine';
 import {
+  detectInAppBrowser,
   extractAndStripActivationToken,
   extractAndStripOAuthCallbackParams,
+  InAppBrowserInfo,
   setPendingActivationToken,
 } from '@/lib/google-oauth';
 import {
@@ -426,6 +428,26 @@ function formatBusinessError(err: unknown, fallback: string): string {
     ['DUPLICATE_GOOGLE_IDENTITY', 'Phát hiện trùng định danh Google, hệ thống đã chặn đăng nhập.'],
     ['INVALID_MANAGER_EMAIL', 'Email Google quản lý không đúng định dạng.'],
     ['PROFILE_NOT_ACTIVE', 'Hồ sơ nhân sự đang tạm khóa hoặc đã bị thu hồi quyền.'],
+    [
+      'GOOGLE_NONCE_REQUIRED',
+      'Thiếu tham số bảo mật phiên Google (nonce). Vui lòng tải lại trang và thử lại.',
+    ],
+    [
+      'GOOGLE_REDIRECT_URI_NOT_ALLOWED',
+      'Địa chỉ callback OAuth không khớp danh sách được máy chủ cho phép.',
+    ],
+    [
+      'AUTH_BAN_FAILED',
+      'Không khóa được tài khoản xác thực ở máy chủ. Chưa hoàn tất gỡ/thu hồi, vui lòng thử lại an toàn.',
+    ],
+    [
+      'AUTH_UNBAN_FAILED',
+      'Đã ghi nhận liên kết trên hồ sơ nhưng chưa mở khóa được tài khoản đăng nhập. Vui lòng bấm duyệt lại.',
+    ],
+    [
+      'SESSION_REVOKE_FAILED',
+      'Chưa ngắt hết phiên đăng nhập cũ ở máy chủ. Vui lòng thử thu hồi lại ngay.',
+    ],
   ];
   for (const [code, text] of codeMap) {
     if (raw.includes(code)) return text;
@@ -507,6 +529,11 @@ function LoginScreen({
   const [activationToken, setActivationToken] = useState<string | null>(null);
   const [pendingClaimedEmail, setPendingClaimedEmail] = useState<string | null>(null);
   const [googleAuthEnabled, setGoogleAuthEnabled] = useState<boolean>(false);
+  const [inAppBrowser, setInAppBrowser] = useState<InAppBrowserInfo>({
+    isInApp: false,
+    appName: null,
+  });
+  const [copiedInAppLink, setCopiedInAppLink] = useState(false);
   const [mockGoogleAccounts, setMockGoogleAccounts] = useState<MockGoogleTestAccount[]>([]);
   const employeePortal = isEmployeePortalMode();
   const visibleError = errorMsg || externalError || null;
@@ -515,6 +542,8 @@ function LoginScreen({
     let mounted = true;
     void Promise.resolve().then(async () => {
       if (!mounted) return;
+      const detectedInApp = detectInAppBrowser();
+      setInAppBrowser(detectedInApp);
       const cb = extractAndStripOAuthCallbackParams();
       const token = extractAndStripActivationToken();
 
@@ -793,10 +822,54 @@ function LoginScreen({
 
               {employeePortal ? (
                 <div className="space-y-4">
+                  {inAppBrowser.isInApp && (
+                    <div className="rounded-2xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950 space-y-2">
+                      <p className="font-bold">
+                        Vui lòng mở bằng Safari hoặc Chrome để đăng nhập Google
+                      </p>
+                      <p className="leading-5">
+                        Bạn đang mở từ trình duyệt bên trong{' '}
+                        <strong>{inAppBrowser.appName || 'ứng dụng nhắn tin'}</strong> (Google
+                        chặn đăng nhập bên trong khung chat).{' '}
+                        {activationToken
+                          ? 'Link kích hoạt 1 lần của bạn vẫn còn nguyên vẹn và chưa bị trừ lượt.'
+                          : ''}
+                      </p>
+                      <p className="leading-5 text-amber-900">
+                        Bấm nút menu góc màn hình → chọn <strong>Mở bằng Safari / Chrome</strong>,
+                        hoặc sao chép link dưới đây rồi dán sang Safari / Chrome:
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (typeof window !== 'undefined' && navigator?.clipboard) {
+                            void navigator.clipboard.writeText(window.location.href).then(() => {
+                              setCopiedInAppLink(true);
+                              setTimeout(() => setCopiedInAppLink(false), 2500);
+                            });
+                          }
+                        }}
+                        className="flex h-9 w-full items-center justify-center gap-1.5 rounded-xl border border-amber-400 bg-white px-3 text-xs font-bold text-amber-950 hover:bg-amber-100 transition cursor-pointer"
+                      >
+                        {copiedInAppLink ? (
+                          <>
+                            <Check className="size-3.5 text-emerald-700" />
+                            <span>Đã chép link — hãy dán vào Safari / Chrome</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="size-3.5" />
+                            <span>Sao chép link để mở bằng Safari / Chrome</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
+
                   {import.meta.env.VITE_MOCK_ACCEPTANCE !== '1' ? (
                     <button
                       type="button"
-                      disabled={loading || !googleAuthEnabled}
+                      disabled={loading || !googleAuthEnabled || inAppBrowser.isInApp}
                       onClick={() => void handleEmployeeGoogleSignIn()}
                       className="flex h-12 w-full items-center justify-center gap-2.5 rounded-2xl bg-[#176448] px-5 text-sm font-bold text-white shadow-md hover:bg-[#124d37] transition active:scale-[0.99] disabled:opacity-60 cursor-pointer"
                     >

@@ -72,6 +72,18 @@ export interface GoogleIdentityHistoryEntry {
   created_at: string;
 }
 
+export type AuthBanMutationResult = { ok: true } | { ok: false; error: string };
+
+export type RevokeSessionsResult =
+  | {
+      ok: true;
+      revokedSessions: number;
+      revokedGrants: number;
+      activeSessionsRemaining: number;
+      activeGrantsRemaining: number;
+    }
+  | { ok: false; error: string };
+
 export interface GoogleLinkActionDeps {
   sha256Hex: (value: string) => Promise<string>;
   employeePortalOrigin: string;
@@ -79,72 +91,80 @@ export interface GoogleLinkActionDeps {
     organizationId: string,
     profileId: string,
   ) => Promise<AdminGoogleTargetProfile | null>;
-  findProfileIdByGoogleSub: (googleSub: string) => Promise<string | null>;
-  cancelActiveLinksAndPendingRequests: (
-    organizationId: string,
-    profileId: string,
-    cancelledBy: string,
-    cancelledAtIso: string,
-  ) => Promise<number>;
-  insertActivationLink: (input: {
-    organizationId: string;
-    profileId: string;
-    tokenHash: string;
-    expiresAtIso: string;
-    createdBy: string;
-  }) => Promise<{ id: string }>;
   listLinkStatusForOrg: (organizationId: string) => Promise<{
     pendingRequests: PendingGoogleLinkRequest[];
     activeLinks: ActivationLinkSummary[];
     histories: GoogleIdentityHistoryEntry[];
   }>;
-  findLinkRequestById: (
-    organizationId: string,
-    requestId: string,
-  ) => Promise<PendingGoogleLinkRequest | null>;
-  bindGoogleIdentityToProfile: (input: {
+  createActivationLinkAtomic: (input: {
     organizationId: string;
+    actorId: string;
     profileId: string;
-    googleSub: string;
-    googleEmail: string;
-    linkedAtIso: string;
-    linkedBy: string;
-  }) => Promise<AdminGoogleTargetProfile>;
-  markLinkRequestReviewed: (input: {
+    tokenHash: string;
+    expiresAtIso: string;
+    expiresInHours: number;
+    nowIso: string;
+  }) => Promise<
+    | { ok: true; linkId: string; profileId: string; employeeCode: string | null }
+    | { ok: false; error: string; status: number }
+  >;
+  cancelActivationLinksAtomic: (input: {
     organizationId: string;
+    actorId: string;
+    profileId: string;
+    nowIso: string;
+  }) => Promise<
+    | { ok: true; profileId: string; cancelledCount: number }
+    | { ok: false; error: string; status: number }
+  >;
+  approveGoogleLinkAtomic: (input: {
+    organizationId: string;
+    actorId: string;
     requestId: string;
-    status: 'approved' | 'rejected';
-    reviewedBy: string;
-    reviewedAtIso: string;
-    reviewNote: string | null;
-  }) => Promise<void>;
-  clearGoogleIdentityOnProfile: (
-    organizationId: string,
-    profileId: string,
-    options: { deactivate: boolean },
-  ) => Promise<AdminGoogleTargetProfile>;
-  banAuthUser: (userId: string) => Promise<void>;
-  unbanAuthUser: (userId: string) => Promise<void>;
-  revokeUserSessions: (userId: string) => Promise<void>;
-  appendGoogleHistory: (input: {
+    note: string | null;
+    nowIso: string;
+  }) => Promise<
+    | {
+        ok: true;
+        requestId: string;
+        profile: AdminGoogleTargetProfile;
+        alreadyApproved?: boolean;
+      }
+    | { ok: false; error: string; status: number }
+  >;
+  rejectGoogleLinkAtomic: (input: {
     organizationId: string;
+    actorId: string;
+    requestId: string;
+    note: string | null;
+    nowIso: string;
+  }) => Promise<
+    | { ok: true; requestId: string }
+    | { ok: false; error: string; status: number }
+  >;
+  unlinkGoogleIdentityAtomic: (input: {
+    organizationId: string;
+    actorId: string;
     profileId: string;
-    action: GoogleIdentityHistoryEntry['action'];
-    oldGoogleSub?: string | null;
-    newGoogleSub?: string | null;
-    oldGoogleEmail?: string | null;
-    newGoogleEmail?: string | null;
-    actorId: string;
-    reason?: string | null;
-  }) => Promise<void>;
-  appendAuditLog: (input: {
+    reason: string | null;
+    nowIso: string;
+  }) => Promise<
+    | { ok: true; profile: AdminGoogleTargetProfile }
+    | { ok: false; error: string; status: number }
+  >;
+  revokeStaffAccessAtomic: (input: {
     organizationId: string;
     actorId: string;
-    action: string;
-    entityType: string;
-    entityId: string;
-    metadata: Record<string, unknown>;
-  }) => Promise<void>;
+    profileId: string;
+    reason: string | null;
+    nowIso: string;
+  }) => Promise<
+    | { ok: true; profile: AdminGoogleTargetProfile }
+    | { ok: false; error: string; status: number }
+  >;
+  banAuthUser: (userId: string) => Promise<AuthBanMutationResult>;
+  unbanAuthUser: (userId: string) => Promise<AuthBanMutationResult>;
+  revokeUserSessions: (userId: string) => Promise<RevokeSessionsResult>;
   generateRandomToken?: () => string;
   nowMs?: () => number;
 }
@@ -162,6 +182,41 @@ function defaultRandomToken(): string {
     binary += String.fromCharCode(bytes[i]);
   }
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+async function enforceAuthBanAndSessionRevocation(
+  userId: string,
+  deps: GoogleLinkActionDeps,
+): Promise<GoogleLinkActionResponse | null> {
+  const banRes = await deps.banAuthUser(userId);
+  if (!banRes.ok) {
+    return {
+      status: 503,
+      body: {
+        error: 'AUTH_BAN_FAILED',
+        retryable: true,
+        detail: banRes.error,
+      },
+    };
+  }
+
+  const revokeRes = await deps.revokeUserSessions(userId);
+  if (
+    !revokeRes.ok ||
+    revokeRes.activeSessionsRemaining !== 0 ||
+    revokeRes.activeGrantsRemaining !== 0
+  ) {
+    return {
+      status: 503,
+      body: {
+        error: 'SESSION_REVOKE_FAILED',
+        retryable: true,
+        detail: revokeRes.ok ? 'ACTIVE_SESSIONS_REMAIN' : revokeRes.error,
+      },
+    };
+  }
+
+  return null;
 }
 
 export async function handleGoogleLinkAction(
@@ -188,71 +243,34 @@ export async function handleGoogleLinkAction(
       return { status: 400, body: { error: 'PROFILE_ID_REQUIRED' } };
     }
 
-    const target = await deps.findTargetProfile(actor.organization_id, profileId);
-    if (!target) {
-      return { status: 404, body: { error: 'EMPLOYEE_NOT_FOUND' } };
-    }
-    if (!target.active) {
-      return { status: 400, body: { error: 'PROFILE_NOT_ACTIVE' } };
-    }
-    if (target.role !== 'employee') {
-      return { status: 403, body: { error: 'ACTIVATION_LINK_EMPLOYEE_ONLY' } };
-    }
-    if (target.google_sub) {
-      return { status: 409, body: { error: 'PROFILE_ALREADY_LINKED_UNLINK_FIRST' } };
-    }
-
     const requestedHours = Number(body.expiresInHours ?? 24);
     const expiresInHours = Number.isFinite(requestedHours)
       ? Math.min(72, Math.max(1, Math.round(requestedHours)))
       : 24;
     const expiresAtIso = new Date(nowMs + expiresInHours * 3600 * 1000).toISOString();
 
-    await deps.cancelActiveLinksAndPendingRequests(
-      actor.organization_id,
-      target.id,
-      actor.id,
-      nowIso,
-    );
-
     const rawToken = (deps.generateRandomToken ?? defaultRandomToken)();
     const tokenHash = await deps.sha256Hex(rawToken);
-    const link = await deps.insertActivationLink({
+    const created = await deps.createActivationLinkAtomic({
       organizationId: actor.organization_id,
-      profileId: target.id,
+      actorId: actor.id,
+      profileId,
       tokenHash,
       expiresAtIso,
-      createdBy: actor.id,
+      expiresInHours,
+      nowIso,
     });
-
-    await deps.appendGoogleHistory({
-      organizationId: actor.organization_id,
-      profileId: target.id,
-      action: 'link_created',
-      actorId: actor.id,
-      reason: `Tạo link kích hoạt hiệu lực ${expiresInHours} giờ`,
-    });
-
-    await deps.appendAuditLog({
-      organizationId: actor.organization_id,
-      actorId: actor.id,
-      action: 'create_activation_link',
-      entityType: 'staff_activation_links',
-      entityId: link.id,
-      metadata: {
-        profileId: target.id,
-        employeeCode: target.employee_code,
-        expiresAt: expiresAtIso,
-      },
-    });
+    if (!created.ok) {
+      return { status: created.status, body: { error: created.error } };
+    }
 
     const baseOrigin = deps.employeePortalOrigin.trim().replace(/\/+$/, '');
     return {
       status: 200,
       body: {
-        linkId: link.id,
-        profileId: target.id,
-        employeeCode: target.employee_code,
+        linkId: created.linkId,
+        profileId: created.profileId,
+        employeeCode: created.employeeCode,
         expiresAt: expiresAtIso,
         activationUrl: `${baseOrigin}/?activate=${encodeURIComponent(rawToken)}`,
       },
@@ -265,39 +283,20 @@ export async function handleGoogleLinkAction(
       return { status: 400, body: { error: 'PROFILE_ID_REQUIRED' } };
     }
 
-    const target = await deps.findTargetProfile(actor.organization_id, profileId);
-    if (!target) {
-      return { status: 404, body: { error: 'EMPLOYEE_NOT_FOUND' } };
-    }
-    if (target.role !== 'employee') {
-      return { status: 403, body: { error: 'ACTIVATION_LINK_EMPLOYEE_ONLY' } };
-    }
-
-    const cancelledCount = await deps.cancelActiveLinksAndPendingRequests(
-      actor.organization_id,
-      target.id,
-      actor.id,
+    const cancelled = await deps.cancelActivationLinksAtomic({
+      organizationId: actor.organization_id,
+      actorId: actor.id,
+      profileId,
       nowIso,
-    );
-
-    await deps.appendGoogleHistory({
-      organizationId: actor.organization_id,
-      profileId: target.id,
-      action: 'link_cancelled',
-      actorId: actor.id,
-      reason: 'Quản lý hủy link kích hoạt đang mở',
     });
+    if (!cancelled.ok) {
+      return { status: cancelled.status, body: { error: cancelled.error } };
+    }
 
-    await deps.appendAuditLog({
-      organizationId: actor.organization_id,
-      actorId: actor.id,
-      action: 'cancel_activation_link',
-      entityType: 'profiles',
-      entityId: target.id,
-      metadata: { employeeCode: target.employee_code, cancelledCount },
-    });
-
-    return { status: 200, body: { profileId: target.id, cancelledCount } };
+    return {
+      status: 200,
+      body: { profileId: cancelled.profileId, cancelledCount: cancelled.cancelledCount },
+    };
   }
 
   if (action === 'approve_google_link') {
@@ -310,76 +309,38 @@ export async function handleGoogleLinkAction(
       return { status: 400, body: { error: 'REQUEST_ID_REQUIRED' } };
     }
 
-    const reqRow = await deps.findLinkRequestById(actor.organization_id, requestId);
-    if (!reqRow) {
-      return { status: 404, body: { error: 'LINK_REQUEST_NOT_FOUND' } };
-    }
-    if (reqRow.status !== 'pending') {
-      return { status: 400, body: { error: 'LINK_REQUEST_NOT_PENDING' } };
-    }
-
-    const target = await deps.findTargetProfile(actor.organization_id, reqRow.profile_id);
-    if (!target) {
-      return { status: 404, body: { error: 'EMPLOYEE_NOT_FOUND' } };
-    }
-    if (!target.active) {
-      return { status: 400, body: { error: 'PROFILE_NOT_ACTIVE' } };
-    }
-    if (target.role !== 'employee') {
-      return { status: 403, body: { error: 'ACTIVATION_LINK_EMPLOYEE_ONLY' } };
-    }
-    if (target.google_sub) {
-      return { status: 409, body: { error: 'PROFILE_ALREADY_LINKED_UNLINK_FIRST' } };
-    }
-
-    const existingOwnerId = await deps.findProfileIdByGoogleSub(reqRow.google_sub);
-    if (existingOwnerId) {
-      return { status: 409, body: { error: 'GOOGLE_IDENTITY_ALREADY_BOUND' } };
-    }
-
     const note = typeof body.note === 'string' && body.note.trim() ? body.note.trim() : null;
-    const updatedProfile = await deps.bindGoogleIdentityToProfile({
-      organizationId: actor.organization_id,
-      profileId: target.id,
-      googleSub: reqRow.google_sub,
-      googleEmail: reqRow.google_email,
-      linkedAtIso: nowIso,
-      linkedBy: actor.id,
-    });
-    await deps.unbanAuthUser(target.id);
-    await deps.markLinkRequestReviewed({
-      organizationId: actor.organization_id,
-      requestId: reqRow.id,
-      status: 'approved',
-      reviewedBy: actor.id,
-      reviewedAtIso: nowIso,
-      reviewNote: note,
-    });
-
-    await deps.appendGoogleHistory({
-      organizationId: actor.organization_id,
-      profileId: target.id,
-      action: 'link_approved',
-      newGoogleSub: reqRow.google_sub,
-      newGoogleEmail: reqRow.google_email,
-      actorId: actor.id,
-      reason: note || 'Chủ tiệm xác nhận liên kết Google 1 lần',
-    });
-
-    await deps.appendAuditLog({
+    const approved = await deps.approveGoogleLinkAtomic({
       organizationId: actor.organization_id,
       actorId: actor.id,
-      action: 'approve_google_link',
-      entityType: 'profiles',
-      entityId: target.id,
-      metadata: {
-        requestId: reqRow.id,
-        employeeCode: target.employee_code,
-        googleEmail: reqRow.google_email,
+      requestId,
+      note,
+      nowIso,
+    });
+    if (!approved.ok) {
+      return { status: approved.status, body: { error: approved.error } };
+    }
+
+    const unbanRes = await deps.unbanAuthUser(approved.profile.id);
+    if (!unbanRes.ok) {
+      return {
+        status: 503,
+        body: {
+          error: 'AUTH_UNBAN_FAILED',
+          retryable: true,
+          detail: unbanRes.error,
+        },
+      };
+    }
+
+    return {
+      status: 200,
+      body: {
+        profile: approved.profile,
+        requestId: approved.requestId,
+        unbanVerified: true,
       },
-    });
-
-    return { status: 200, body: { profile: updatedProfile, requestId: reqRow.id } };
+    };
   }
 
   if (action === 'reject_google_link') {
@@ -392,44 +353,19 @@ export async function handleGoogleLinkAction(
       return { status: 400, body: { error: 'REQUEST_ID_REQUIRED' } };
     }
 
-    const reqRow = await deps.findLinkRequestById(actor.organization_id, requestId);
-    if (!reqRow) {
-      return { status: 404, body: { error: 'LINK_REQUEST_NOT_FOUND' } };
-    }
-    if (reqRow.status !== 'pending') {
-      return { status: 400, body: { error: 'LINK_REQUEST_NOT_PENDING' } };
-    }
-
     const note = typeof body.note === 'string' && body.note.trim() ? body.note.trim() : null;
-    await deps.markLinkRequestReviewed({
-      organizationId: actor.organization_id,
-      requestId: reqRow.id,
-      status: 'rejected',
-      reviewedBy: actor.id,
-      reviewedAtIso: nowIso,
-      reviewNote: note,
-    });
-
-    await deps.appendGoogleHistory({
-      organizationId: actor.organization_id,
-      profileId: reqRow.profile_id,
-      action: 'link_rejected',
-      newGoogleSub: reqRow.google_sub,
-      newGoogleEmail: reqRow.google_email,
-      actorId: actor.id,
-      reason: note || 'Chủ tiệm từ chối yêu cầu liên kết Google',
-    });
-
-    await deps.appendAuditLog({
+    const rejected = await deps.rejectGoogleLinkAtomic({
       organizationId: actor.organization_id,
       actorId: actor.id,
-      action: 'reject_google_link',
-      entityType: 'google_link_requests',
-      entityId: reqRow.id,
-      metadata: { profileId: reqRow.profile_id, googleEmail: reqRow.google_email },
+      requestId,
+      note,
+      nowIso,
     });
+    if (!rejected.ok) {
+      return { status: rejected.status, body: { error: rejected.error } };
+    }
 
-    return { status: 200, body: { requestId: reqRow.id, status: 'rejected' } };
+    return { status: 200, body: { requestId: rejected.requestId, status: 'rejected' } };
   }
 
   if (action === 'unlink_google_for_rebind') {
@@ -450,47 +386,34 @@ export async function handleGoogleLinkAction(
       return { status: 400, body: { error: 'CANNOT_UNLINK_OWNER' } };
     }
 
+    const authFailure = await enforceAuthBanAndSessionRevocation(target.id, deps);
+    if (authFailure) {
+      return authFailure;
+    }
+
     const reason =
       typeof body.reason === 'string' && body.reason.trim()
         ? body.reason.trim()
         : 'Chủ tiệm gỡ Gmail cũ để liên kết tài khoản Google mới';
 
-    await deps.cancelActiveLinksAndPendingRequests(
-      actor.organization_id,
-      target.id,
-      actor.id,
-      nowIso,
-    );
-    const updatedProfile = await deps.clearGoogleIdentityOnProfile(actor.organization_id, target.id, {
-      deactivate: false,
-    });
-    await deps.banAuthUser(target.id);
-    await deps.revokeUserSessions(target.id);
-
-    await deps.appendGoogleHistory({
+    const unlinked = await deps.unlinkGoogleIdentityAtomic({
       organizationId: actor.organization_id,
+      actorId: actor.id,
       profileId: target.id,
-      action: 'google_unlinked',
-      oldGoogleSub: target.google_sub,
-      oldGoogleEmail: target.google_email,
-      actorId: actor.id,
       reason,
+      nowIso,
     });
+    if (!unlinked.ok) {
+      return {
+        status: unlinked.status,
+        body: { error: unlinked.error, retryable: unlinked.status >= 500 },
+      };
+    }
 
-    await deps.appendAuditLog({
-      organizationId: actor.organization_id,
-      actorId: actor.id,
-      action: 'unlink_google_for_rebind',
-      entityType: 'profiles',
-      entityId: target.id,
-      metadata: {
-        employeeCode: target.employee_code,
-        oldGoogleEmail: target.google_email,
-        reason,
-      },
-    });
-
-    return { status: 200, body: { profile: updatedProfile } };
+    return {
+      status: 200,
+      body: { profile: unlinked.profile, revocationVerified: true },
+    };
   }
 
   if (action === 'revoke_staff_access') {
@@ -514,47 +437,34 @@ export async function handleGoogleLinkAction(
       return { status: 403, body: { error: 'CANNOT_REVOKE_OWNER' } };
     }
 
+    const authFailure = await enforceAuthBanAndSessionRevocation(target.id, deps);
+    if (authFailure) {
+      return authFailure;
+    }
+
     const reason =
       typeof body.reason === 'string' && body.reason.trim()
         ? body.reason.trim()
         : 'Chủ tiệm thu hồi quyền truy cập nhân sự';
 
-    await deps.cancelActiveLinksAndPendingRequests(
-      actor.organization_id,
-      target.id,
-      actor.id,
-      nowIso,
-    );
-    const updatedProfile = await deps.clearGoogleIdentityOnProfile(actor.organization_id, target.id, {
-      deactivate: true,
-    });
-    await deps.banAuthUser(target.id);
-    await deps.revokeUserSessions(target.id);
-
-    await deps.appendGoogleHistory({
+    const revoked = await deps.revokeStaffAccessAtomic({
       organizationId: actor.organization_id,
+      actorId: actor.id,
       profileId: target.id,
-      action: 'staff_revoked',
-      oldGoogleSub: target.google_sub,
-      oldGoogleEmail: target.google_email,
-      actorId: actor.id,
       reason,
+      nowIso,
     });
+    if (!revoked.ok) {
+      return {
+        status: revoked.status,
+        body: { error: revoked.error, retryable: revoked.status >= 500 },
+      };
+    }
 
-    await deps.appendAuditLog({
-      organizationId: actor.organization_id,
-      actorId: actor.id,
-      action: 'revoke_staff_access',
-      entityType: 'profiles',
-      entityId: target.id,
-      metadata: {
-        employeeCode: target.employee_code,
-        oldGoogleEmail: target.google_email,
-        reason,
-      },
-    });
-
-    return { status: 200, body: { profile: updatedProfile } };
+    return {
+      status: 200,
+      body: { profile: revoked.profile, revocationVerified: true },
+    };
   }
 
   return { status: 400, body: { error: 'UNKNOWN_ACTION' } };

@@ -9,6 +9,44 @@ export const GOOGLE_AUTH_CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
 };
 
+export const MIN_NONCE_LENGTH = 16;
+export const MAX_NONCE_LENGTH = 256;
+
+export function normalizeEmail(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+export function resolveAllowedRedirectUri(
+  requested: string,
+  allowedRedirectUris: string[],
+): string | null {
+  const trimmed = requested.trim();
+  if (!trimmed || allowedRedirectUris.length === 0) return null;
+  let parsedRequested: URL;
+  try {
+    parsedRequested = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (
+    (parsedRequested.protocol !== 'https:' && parsedRequested.protocol !== 'http:') ||
+    parsedRequested.hash !== ''
+  ) {
+    return null;
+  }
+  for (const candidate of allowedRedirectUris) {
+    try {
+      const parsedAllowed = new URL(candidate.trim());
+      if (parsedAllowed.hash === '' && parsedRequested.href === parsedAllowed.href) {
+        return parsedAllowed.href;
+      }
+    } catch {
+      // ignore malformed configured allowlist entries
+    }
+  }
+  return null;
+}
+
 export interface GoogleAuthProfileRecord {
   id: string;
   organization_id: string;
@@ -70,6 +108,7 @@ export interface ManagerAccessGrantInput {
 
 export interface GoogleAuthDeps {
   sha256Hex: (value: string) => Promise<string>;
+  allowedRedirectUris: string[];
   pruneExpiredRateLimits: (cutoffIso: string) => Promise<void>;
   countRateLimits: (
     ipHash: string,
@@ -82,7 +121,7 @@ export interface GoogleAuthDeps {
     code: string;
     codeVerifier: string;
     redirectUri: string;
-    nonce?: string;
+    nonce: string;
   }) => Promise<{ ok: true; identity: GoogleOidcIdentity } | { ok: false; reason: string }>;
   findActivationLinkByHash: (tokenHash: string) => Promise<ActivationLinkRecord | null>;
   markActivationLinkExpired: (linkId: string) => Promise<void>;
@@ -90,7 +129,9 @@ export interface GoogleAuthDeps {
   findProfilesByGoogleSub: (googleSub: string) => Promise<GoogleAuthProfileRecord[]>;
   findPendingRequestByGoogleSub: (googleSub: string) => Promise<GoogleLinkRequestRecord | null>;
   findPendingRequestByProfileId: (profileId: string) => Promise<GoogleLinkRequestRecord | null>;
+  findPendingRequestByActivationLinkId: (linkId: string) => Promise<GoogleLinkRequestRecord | null>;
   claimActivationLink: (input: {
+    tokenHash: string;
     linkId: string;
     organizationId: string;
     profileId: string;
@@ -98,7 +139,10 @@ export interface GoogleAuthDeps {
     googleEmail: string;
     googleName: string | null;
     claimedAtIso: string;
-  }) => Promise<{ ok: true; requestId: string } | { ok: false; error: string }>;
+  }) => Promise<
+    | { ok: true; requestId: string; alreadyClaimed?: boolean }
+    | { ok: false; error: string; httpStatus?: number }
+  >;
   syncProfileGoogleEmail: (profileId: string, googleEmail: string) => Promise<void>;
   issueSupabaseSession: (userId: string) => Promise<SupabaseSessionTokens | null>;
   verifyAccessJwt: (
@@ -193,7 +237,13 @@ export async function processGoogleAuthRequest(
       return reply({ error: 'MANAGER_ACCESS_REQUIRED' }, 403);
     }
 
-    const managers = await deps.findActiveManagersByApprovedEmail(accessRes.identity.email);
+    const verifiedEmail = normalizeEmail(accessRes.identity.email);
+    const rawManagers = await deps.findActiveManagersByApprovedEmail(verifiedEmail);
+    const managers = rawManagers.filter(
+      (candidate) =>
+        typeof candidate.approved_manager_email === 'string' &&
+        normalizeEmail(candidate.approved_manager_email) === verifiedEmail,
+    );
     if (managers.length > 1) {
       await deps.recordRateLimitAttempt(ipHash, rateKey);
       return reply({ error: 'DUPLICATE_MANAGER_EMAIL' }, 409);
@@ -224,7 +274,7 @@ export async function processGoogleAuthRequest(
       userId: managerProfile.id,
       organizationId: managerProfile.organization_id,
       cfAccessSub: accessRes.identity.sub,
-      cfAccessEmail: accessRes.identity.email,
+      cfAccessEmail: verifiedEmail,
       cfAccessAud: accessRes.identity.aud,
       cfAccessExpIso: accessRes.identity.expIso,
     });
@@ -243,98 +293,134 @@ export async function processGoogleAuthRequest(
   const code = typeof body.code === 'string' ? body.code.trim() : '';
   const codeVerifier = typeof body.codeVerifier === 'string' ? body.codeVerifier.trim() : '';
   const redirectUri = typeof body.redirectUri === 'string' ? body.redirectUri.trim() : '';
-  const nonce = typeof body.nonce === 'string' && body.nonce.trim() ? body.nonce.trim() : undefined;
+  const nonce = typeof body.nonce === 'string' ? body.nonce.trim() : '';
 
-  if (mode === 'claim_activation') {
+  if (mode === 'claim_activation' || mode === 'employee_google_login') {
     if (
-      !activationToken ||
-      activationToken.length < 16 ||
-      activationToken.length > 256 ||
-      !code ||
-      !codeVerifier ||
-      !redirectUri
+      !nonce ||
+      nonce.length < MIN_NONCE_LENGTH ||
+      nonce.length > MAX_NONCE_LENGTH ||
+      /\s/.test(nonce)
     ) {
       await deps.recordRateLimitAttempt(ipHash, rateKey);
-      return reply({ error: 'ACTIVATION_LINK_INVALID_OR_EXPIRED' }, 400);
+      return reply({ error: 'GOOGLE_NONCE_REQUIRED' }, 400);
+    }
+    const allowedRedirectUri = resolveAllowedRedirectUri(redirectUri, deps.allowedRedirectUris);
+    if (!allowedRedirectUri) {
+      await deps.recordRateLimitAttempt(ipHash, rateKey);
+      return reply({ error: 'GOOGLE_REDIRECT_URI_NOT_ALLOWED' }, 400);
     }
 
-    const link = await deps.findActivationLinkByHash(activationTokenHash);
-    const expiresAtMs = link ? Date.parse(link.expires_at) : NaN;
-    if (!link || link.status !== 'active' || !Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) {
-      if (link && link.status === 'active' && Number.isFinite(expiresAtMs) && expiresAtMs <= nowMs) {
-        await deps.markActivationLinkExpired(link.id);
+    if (mode === 'claim_activation') {
+      if (
+        !activationToken ||
+        activationToken.length < 16 ||
+        activationToken.length > 256 ||
+        !code ||
+        !codeVerifier
+      ) {
+        await deps.recordRateLimitAttempt(ipHash, rateKey);
+        return reply({ error: 'ACTIVATION_LINK_INVALID_OR_EXPIRED' }, 400);
       }
-      await deps.recordRateLimitAttempt(ipHash, rateKey);
-      return reply({ error: 'ACTIVATION_LINK_INVALID_OR_EXPIRED' }, 400);
+
+      const link = await deps.findActivationLinkByHash(activationTokenHash);
+      const expiresAtMs = link ? Date.parse(link.expires_at) : NaN;
+      let pendingRetryForLink: GoogleLinkRequestRecord | null = null;
+      if (!link || link.status === 'cancelled' || link.status === 'expired') {
+        await deps.recordRateLimitAttempt(ipHash, rateKey);
+        return reply({ error: 'ACTIVATION_LINK_INVALID_OR_EXPIRED' }, 400);
+      }
+      if (link.status === 'used') {
+        pendingRetryForLink = await deps.findPendingRequestByActivationLinkId(link.id);
+        if (!pendingRetryForLink) {
+          await deps.recordRateLimitAttempt(ipHash, rateKey);
+          return reply({ error: 'ACTIVATION_LINK_INVALID_OR_EXPIRED' }, 400);
+        }
+      } else if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) {
+        if (Number.isFinite(expiresAtMs) && expiresAtMs <= nowMs) {
+          await deps.markActivationLinkExpired(link.id);
+        }
+        await deps.recordRateLimitAttempt(ipHash, rateKey);
+        return reply({ error: 'ACTIVATION_LINK_INVALID_OR_EXPIRED' }, 400);
+      }
+
+      const profile = await deps.findProfileById(link.profile_id);
+      if (!profile || !profile.active) {
+        await deps.recordRateLimitAttempt(ipHash, rateKey);
+        return reply({ error: 'PROFILE_NOT_ACTIVE' }, 403);
+      }
+      if (profile.role !== 'employee') {
+        await deps.recordRateLimitAttempt(ipHash, rateKey);
+        return reply({ error: 'ACTIVATION_LINK_EMPLOYEE_ONLY' }, 403);
+      }
+      if (profile.google_sub) {
+        await deps.recordRateLimitAttempt(ipHash, rateKey);
+        return reply({ error: 'PROFILE_ALREADY_LINKED_UNLINK_FIRST' }, 409);
+      }
+
+      const googleRes = await deps.exchangeAndVerifyGoogleIdentity({
+        code,
+        codeVerifier,
+        redirectUri: allowedRedirectUri,
+        nonce,
+      });
+      if (!googleRes.ok) {
+        await deps.recordRateLimitAttempt(ipHash, rateKey);
+        return reply({ error: googleRes.reason || 'GOOGLE_VERIFICATION_FAILED' }, 401);
+      }
+
+      if (pendingRetryForLink) {
+        if (pendingRetryForLink.google_sub !== googleRes.identity.sub) {
+          await deps.recordRateLimitAttempt(ipHash, rateKey);
+          return reply({ error: 'ACTIVATION_LINK_INVALID_OR_EXPIRED' }, 400);
+        }
+      } else {
+        const existingBound = await deps.findProfilesByGoogleSub(googleRes.identity.sub);
+        if (existingBound.length > 0) {
+          await deps.recordRateLimitAttempt(ipHash, rateKey);
+          return reply({ error: 'GOOGLE_IDENTITY_ALREADY_BOUND' }, 409);
+        }
+
+        const pendingBySub = await deps.findPendingRequestByGoogleSub(googleRes.identity.sub);
+        if (pendingBySub) {
+          await deps.recordRateLimitAttempt(ipHash, rateKey);
+          return reply({ error: 'GOOGLE_IDENTITY_ALREADY_PENDING' }, 409);
+        }
+
+        const pendingByProfile = await deps.findPendingRequestByProfileId(profile.id);
+        if (pendingByProfile) {
+          await deps.recordRateLimitAttempt(ipHash, rateKey);
+          return reply({ error: 'PROFILE_ALREADY_HAS_PENDING_REQUEST' }, 409);
+        }
+      }
+
+      const claimed = await deps.claimActivationLink({
+        tokenHash: activationTokenHash,
+        linkId: link.id,
+        organizationId: profile.organization_id,
+        profileId: profile.id,
+        googleSub: googleRes.identity.sub,
+        googleEmail: normalizeEmail(googleRes.identity.email),
+        googleName: googleRes.identity.name,
+        claimedAtIso: new Date(nowMs).toISOString(),
+      });
+      if (!claimed.ok) {
+        await deps.recordRateLimitAttempt(ipHash, rateKey);
+        return reply(
+          { error: claimed.error || 'ACTIVATION_CLAIM_FAILED' },
+          claimed.httpStatus ?? 409,
+        );
+      }
+
+      await deps.clearRateLimitAttempts(ipHash, rateKey);
+      return reply({
+        status: 'PENDING_OWNER_APPROVAL',
+        googleEmail: normalizeEmail(googleRes.identity.email),
+        requestId: claimed.requestId,
+      });
     }
 
-    const profile = await deps.findProfileById(link.profile_id);
-    if (!profile || !profile.active) {
-      await deps.recordRateLimitAttempt(ipHash, rateKey);
-      return reply({ error: 'PROFILE_NOT_ACTIVE' }, 403);
-    }
-    if (profile.role !== 'employee') {
-      await deps.recordRateLimitAttempt(ipHash, rateKey);
-      return reply({ error: 'ACTIVATION_LINK_EMPLOYEE_ONLY' }, 403);
-    }
-    if (profile.google_sub) {
-      await deps.recordRateLimitAttempt(ipHash, rateKey);
-      return reply({ error: 'PROFILE_ALREADY_LINKED_UNLINK_FIRST' }, 409);
-    }
-
-    const googleRes = await deps.exchangeAndVerifyGoogleIdentity({
-      code,
-      codeVerifier,
-      redirectUri,
-      nonce,
-    });
-    if (!googleRes.ok) {
-      await deps.recordRateLimitAttempt(ipHash, rateKey);
-      return reply({ error: googleRes.reason || 'GOOGLE_VERIFICATION_FAILED' }, 401);
-    }
-
-    const existingBound = await deps.findProfilesByGoogleSub(googleRes.identity.sub);
-    if (existingBound.length > 0) {
-      await deps.recordRateLimitAttempt(ipHash, rateKey);
-      return reply({ error: 'GOOGLE_IDENTITY_ALREADY_BOUND' }, 409);
-    }
-
-    const pendingBySub = await deps.findPendingRequestByGoogleSub(googleRes.identity.sub);
-    if (pendingBySub) {
-      await deps.recordRateLimitAttempt(ipHash, rateKey);
-      return reply({ error: 'GOOGLE_IDENTITY_ALREADY_PENDING' }, 409);
-    }
-
-    const pendingByProfile = await deps.findPendingRequestByProfileId(profile.id);
-    if (pendingByProfile) {
-      await deps.recordRateLimitAttempt(ipHash, rateKey);
-      return reply({ error: 'PROFILE_ALREADY_HAS_PENDING_REQUEST' }, 409);
-    }
-
-    const claimed = await deps.claimActivationLink({
-      linkId: link.id,
-      organizationId: profile.organization_id,
-      profileId: profile.id,
-      googleSub: googleRes.identity.sub,
-      googleEmail: googleRes.identity.email,
-      googleName: googleRes.identity.name,
-      claimedAtIso: new Date(nowMs).toISOString(),
-    });
-    if (!claimed.ok) {
-      await deps.recordRateLimitAttempt(ipHash, rateKey);
-      return reply({ error: claimed.error || 'ACTIVATION_CLAIM_FAILED' }, 409);
-    }
-
-    await deps.clearRateLimitAttempts(ipHash, rateKey);
-    return reply({
-      status: 'PENDING_OWNER_APPROVAL',
-      googleEmail: googleRes.identity.email,
-      requestId: claimed.requestId,
-    });
-  }
-
-  if (mode === 'employee_google_login') {
-    if (!code || !codeVerifier || !redirectUri) {
+    if (!code || !codeVerifier) {
       await deps.recordRateLimitAttempt(ipHash, rateKey);
       return reply({ error: 'GOOGLE_AUTH_PAYLOAD_INVALID' }, 400);
     }
@@ -342,7 +428,7 @@ export async function processGoogleAuthRequest(
     const googleRes = await deps.exchangeAndVerifyGoogleIdentity({
       code,
       codeVerifier,
-      redirectUri,
+      redirectUri: allowedRedirectUri,
       nonce,
     });
     if (!googleRes.ok) {
@@ -376,8 +462,9 @@ export async function processGoogleAuthRequest(
       return reply({ error: 'MANAGER_PORTAL_REQUIRED' }, 403);
     }
 
-    if ((profile.google_email || '').toLowerCase() !== googleRes.identity.email) {
-      await deps.syncProfileGoogleEmail(profile.id, googleRes.identity.email);
+    const normalizedEmail = normalizeEmail(googleRes.identity.email);
+    if (normalizeEmail(profile.google_email || '') !== normalizedEmail) {
+      await deps.syncProfileGoogleEmail(profile.id, normalizedEmail);
     }
 
     const session = await deps.issueSupabaseSession(profile.id);

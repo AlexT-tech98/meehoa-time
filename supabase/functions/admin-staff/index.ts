@@ -292,6 +292,26 @@ Deno.serve(async (req: Request) => {
     };
   }
 
+  async function callGoogleLinkRpc<T extends Record<string, unknown>>(
+    fnName: string,
+    params: Record<string, unknown>,
+    fallbackError: string,
+  ): Promise<({ ok: true } & T) | { ok: false; error: string; status: number }> {
+    const { data, error } = await admin.rpc(fnName, params);
+    if (error || !data || typeof data !== 'object') {
+      return { ok: false, error: error?.message || fallbackError, status: 500 };
+    }
+    const payload = data as { ok?: boolean; error?: string; http_status?: number } & T;
+    if (!payload.ok) {
+      return {
+        ok: false,
+        error: payload.error || fallbackError,
+        status: typeof payload.http_status === 'number' ? payload.http_status : 400,
+      };
+    }
+    return { ...payload, ok: true };
+  }
+
   try {
     const body = (await req.json()) as Record<string, unknown>;
     const action = typeof body.action === 'string' ? body.action.trim() : '';
@@ -310,65 +330,11 @@ Deno.serve(async (req: Request) => {
             .eq('organization_id', organizationId)
             .eq('id', profileId)
             .maybeSingle();
-          if (error || !data) return null;
-          return data as AdminGoogleTargetProfile;
-        },
-
-        async findProfileIdByGoogleSub(googleSub) {
-          const { data, error } = await admin
-            .from('profiles')
-            .select('id')
-            .eq('google_sub', googleSub)
-            .maybeSingle();
-          if (error || !data) return null;
-          return data.id as string;
-        },
-
-        async cancelActiveLinksAndPendingRequests(organizationId, profileId, cancelledBy, cancelledAtIso) {
-          const { data: cancelledLinks } = await admin
-            .from('staff_activation_links')
-            .update({
-              status: 'cancelled',
-              cancelled_at: cancelledAtIso,
-              cancelled_by: cancelledBy,
-            })
-            .eq('organization_id', organizationId)
-            .eq('profile_id', profileId)
-            .eq('status', 'active')
-            .select('id');
-
-          await admin
-            .from('google_link_requests')
-            .update({
-              status: 'cancelled',
-              reviewed_by: cancelledBy,
-              reviewed_at: cancelledAtIso,
-              review_note: 'Tự động đóng khi cấp lại hoặc thu hồi liên kết',
-            })
-            .eq('organization_id', organizationId)
-            .eq('profile_id', profileId)
-            .eq('status', 'pending');
-
-          return Array.isArray(cancelledLinks) ? cancelledLinks.length : 0;
-        },
-
-        async insertActivationLink(input) {
-          const { data, error } = await admin
-            .from('staff_activation_links')
-            .insert({
-              organization_id: input.organizationId,
-              profile_id: input.profileId,
-              token_hash: input.tokenHash,
-              status: 'active',
-              expires_at: input.expiresAtIso,
-              created_by: input.createdBy,
-            })
-            .select('id')
-            .single();
-          if (error || !data) {
-            throw new Error(error?.message || 'ACTIVATION_LINK_CREATE_FAILED');
+          if (error) {
+            throw new Error(error.message || 'TARGET_PROFILE_LOOKUP_FAILED');
           }
-          return { id: data.id as string };
+          if (!data) return null;
+          return data as AdminGoogleTargetProfile;
         },
 
         async listLinkStatusForOrg(organizationId) {
@@ -392,6 +358,14 @@ Deno.serve(async (req: Request) => {
               .order('created_at', { ascending: false })
               .limit(50),
           ]);
+          if (reqRes.error || linkRes.error || histRes.error) {
+            throw new Error(
+              reqRes.error?.message ||
+                linkRes.error?.message ||
+                histRes.error?.message ||
+                'LINK_STATUS_LOAD_FAILED',
+            );
+          }
           return {
             pendingRequests: (reqRes.data ?? []) as PendingGoogleLinkRequest[],
             activeLinks: (linkRes.data ?? []) as ActivationLinkSummary[],
@@ -399,118 +373,180 @@ Deno.serve(async (req: Request) => {
           };
         },
 
-        async findLinkRequestById(organizationId, requestId) {
-          const { data, error } = await admin
-            .from('google_link_requests')
-            .select('*')
-            .eq('organization_id', organizationId)
-            .eq('id', requestId)
-            .maybeSingle();
-          if (error || !data) return null;
-          return data as PendingGoogleLinkRequest;
-        },
-
-        async bindGoogleIdentityToProfile(input) {
-          const { data, error } = await admin
-            .from('profiles')
-            .update({
-              google_sub: input.googleSub,
-              google_email: input.googleEmail,
-              google_linked_at: input.linkedAtIso,
-              google_linked_by: input.linkedBy,
-              updated_at: input.linkedAtIso,
-            })
-            .eq('organization_id', input.organizationId)
-            .eq('id', input.profileId)
-            .select(
-              'id, organization_id, employee_code, full_name, role, active, google_sub, google_email, google_linked_at, approved_manager_email',
-            )
-            .single();
-          if (error || !data) {
-            throw new Error(error?.message || 'GOOGLE_BIND_FAILED');
-          }
-          return data as AdminGoogleTargetProfile;
-        },
-
-        async markLinkRequestReviewed(input) {
-          const { error } = await admin
-            .from('google_link_requests')
-            .update({
-              status: input.status,
-              reviewed_by: input.reviewedBy,
-              reviewed_at: input.reviewedAtIso,
-              review_note: input.reviewNote,
-            })
-            .eq('organization_id', input.organizationId)
-            .eq('id', input.requestId)
-            .eq('status', 'pending');
-          if (error) {
-            throw new Error(error.message || 'LINK_REQUEST_UPDATE_FAILED');
-          }
-        },
-
-        async clearGoogleIdentityOnProfile(organizationId, profileId, options) {
-          const patch: Record<string, unknown> = {
-            google_sub: null,
-            google_email: null,
-            google_linked_at: null,
-            google_linked_by: null,
-            updated_at: new Date().toISOString(),
+        async createActivationLinkAtomic(input) {
+          const res = await callGoogleLinkRpc<{
+            link_id: string;
+            profile_id: string;
+            employee_code: string | null;
+          }>(
+            'create_staff_activation_link',
+            {
+              p_organization_id: input.organizationId,
+              p_actor_id: input.actorId,
+              p_profile_id: input.profileId,
+              p_token_hash: input.tokenHash,
+              p_expires_at: input.expiresAtIso,
+              p_expires_in_hours: input.expiresInHours,
+              p_now: input.nowIso,
+            },
+            'ACTIVATION_LINK_CREATE_FAILED',
+          );
+          if (!res.ok) return res;
+          return {
+            ok: true,
+            linkId: res.link_id,
+            profileId: res.profile_id,
+            employeeCode: res.employee_code ?? null,
           };
-          if (options.deactivate) {
-            patch.active = false;
-            patch.approved_manager_email = null;
-          }
-          const { data, error } = await admin
-            .from('profiles')
-            .update(patch)
-            .eq('organization_id', organizationId)
-            .eq('id', profileId)
-            .select(
-              'id, organization_id, employee_code, full_name, role, active, google_sub, google_email, google_linked_at, approved_manager_email',
-            )
-            .single();
-          if (error || !data) {
-            throw new Error(error?.message || 'GOOGLE_UNLINK_FAILED');
-          }
-          return data as AdminGoogleTargetProfile;
+        },
+
+        async cancelActivationLinksAtomic(input) {
+          const res = await callGoogleLinkRpc<{
+            profile_id: string;
+            cancelled_count: number;
+          }>(
+            'cancel_staff_activation_links',
+            {
+              p_organization_id: input.organizationId,
+              p_actor_id: input.actorId,
+              p_profile_id: input.profileId,
+              p_now: input.nowIso,
+            },
+            'ACTIVATION_LINK_CANCEL_FAILED',
+          );
+          if (!res.ok) return res;
+          return {
+            ok: true,
+            profileId: res.profile_id,
+            cancelledCount: Number(res.cancelled_count ?? 0),
+          };
+        },
+
+        async approveGoogleLinkAtomic(input) {
+          const res = await callGoogleLinkRpc<{
+            request_id: string;
+            profile: AdminGoogleTargetProfile;
+            already_approved?: boolean;
+          }>(
+            'approve_staff_google_link',
+            {
+              p_organization_id: input.organizationId,
+              p_actor_id: input.actorId,
+              p_request_id: input.requestId,
+              p_note: input.note,
+              p_now: input.nowIso,
+            },
+            'GOOGLE_BIND_FAILED',
+          );
+          if (!res.ok) return res;
+          return {
+            ok: true,
+            requestId: res.request_id,
+            profile: res.profile,
+            alreadyApproved: Boolean(res.already_approved),
+          };
+        },
+
+        async rejectGoogleLinkAtomic(input) {
+          const res = await callGoogleLinkRpc<{ request_id: string }>(
+            'reject_staff_google_link',
+            {
+              p_organization_id: input.organizationId,
+              p_actor_id: input.actorId,
+              p_request_id: input.requestId,
+              p_note: input.note,
+              p_now: input.nowIso,
+            },
+            'LINK_REQUEST_REJECT_FAILED',
+          );
+          if (!res.ok) return res;
+          return { ok: true, requestId: res.request_id };
+        },
+
+        async unlinkGoogleIdentityAtomic(input) {
+          const res = await callGoogleLinkRpc<{ profile: AdminGoogleTargetProfile }>(
+            'unlink_staff_google_identity',
+            {
+              p_organization_id: input.organizationId,
+              p_actor_id: input.actorId,
+              p_profile_id: input.profileId,
+              p_reason: input.reason,
+              p_now: input.nowIso,
+            },
+            'GOOGLE_UNLINK_FAILED',
+          );
+          if (!res.ok) return res;
+          return { ok: true, profile: res.profile };
+        },
+
+        async revokeStaffAccessAtomic(input) {
+          const res = await callGoogleLinkRpc<{ profile: AdminGoogleTargetProfile }>(
+            'revoke_staff_access_record',
+            {
+              p_organization_id: input.organizationId,
+              p_actor_id: input.actorId,
+              p_profile_id: input.profileId,
+              p_reason: input.reason,
+              p_now: input.nowIso,
+            },
+            'STAFF_REVOKE_FAILED',
+          );
+          if (!res.ok) return res;
+          return { ok: true, profile: res.profile };
         },
 
         async banAuthUser(userId) {
-          await admin.auth.admin.updateUserById(userId, { ban_duration: '876000h' });
+          const { data, error } = await admin.auth.admin.updateUserById(userId, {
+            ban_duration: '876000h',
+          });
+          if (error || !data?.user) {
+            return { ok: false, error: error?.message || 'AUTH_BAN_UPDATE_FAILED' };
+          }
+          const bannedUntilMs = data.user.banned_until ? Date.parse(data.user.banned_until) : NaN;
+          if (!Number.isFinite(bannedUntilMs) || bannedUntilMs <= Date.now()) {
+            return { ok: false, error: 'AUTH_BAN_NOT_EFFECTIVE' };
+          }
+          return { ok: true };
         },
 
         async unbanAuthUser(userId) {
-          await admin.auth.admin.updateUserById(userId, { ban_duration: 'none' });
+          const { data, error } = await admin.auth.admin.updateUserById(userId, {
+            ban_duration: 'none',
+          });
+          if (error || !data?.user) {
+            return { ok: false, error: error?.message || 'AUTH_UNBAN_UPDATE_FAILED' };
+          }
+          const bannedUntilMs = data.user.banned_until ? Date.parse(data.user.banned_until) : NaN;
+          if (Number.isFinite(bannedUntilMs) && bannedUntilMs > Date.now()) {
+            return { ok: false, error: 'AUTH_UNBAN_NOT_EFFECTIVE' };
+          }
+          return { ok: true };
         },
 
         async revokeUserSessions(userId) {
-          await admin.rpc('revoke_user_sessions', { p_user_id: userId });
-        },
-
-        async appendGoogleHistory(input) {
-          await admin.from('google_identity_histories').insert({
-            organization_id: input.organizationId,
-            profile_id: input.profileId,
-            action: input.action,
-            old_google_sub: input.oldGoogleSub ?? null,
-            new_google_sub: input.newGoogleSub ?? null,
-            old_google_email: input.oldGoogleEmail ?? null,
-            new_google_email: input.newGoogleEmail ?? null,
-            actor_id: input.actorId,
-            reason: input.reason ?? null,
-          });
-        },
-
-        async appendAuditLog(input) {
-          await admin.from('audit_logs').insert({
-            organization_id: input.organizationId,
-            actor_id: input.actorId,
-            action: input.action,
-            entity_type: input.entityType,
-            entity_id: input.entityId,
-            metadata: input.metadata,
-          });
+          const { data, error } = await admin.rpc('revoke_user_sessions', { p_user_id: userId });
+          if (error || !data || typeof data !== 'object') {
+            return { ok: false, error: error?.message || 'REVOKE_SESSIONS_RPC_FAILED' };
+          }
+          const res = data as {
+            verified?: boolean;
+            revoked_sessions?: number;
+            revoked_grants?: number;
+            active_sessions_remaining?: number;
+            active_grants_remaining?: number;
+          };
+          const activeSessionsRemaining = Number(res.active_sessions_remaining ?? -1);
+          const activeGrantsRemaining = Number(res.active_grants_remaining ?? -1);
+          if (res.verified !== true || activeSessionsRemaining !== 0 || activeGrantsRemaining !== 0) {
+            return { ok: false, error: 'ACTIVE_SESSIONS_REMAIN' };
+          }
+          return {
+            ok: true,
+            revokedSessions: Number(res.revoked_sessions ?? 0),
+            revokedGrants: Number(res.revoked_grants ?? 0),
+            activeSessionsRemaining,
+            activeGrantsRemaining,
+          };
         },
       });
       return json(result.body, result.status);

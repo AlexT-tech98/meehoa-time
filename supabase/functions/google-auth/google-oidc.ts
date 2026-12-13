@@ -193,7 +193,7 @@ export async function verifyGoogleIdToken(
   idToken: string,
   config: {
     clientId: string;
-    expectedNonce?: string;
+    expectedNonce: string;
     certsUrl?: string;
   },
   options?: {
@@ -265,8 +265,13 @@ export async function verifyGoogleIdToken(
     return { ok: false, reason: 'GOOGLE_TOKEN_IAT_INVALID' };
   }
 
+  const expectedNonce = typeof config.expectedNonce === 'string' ? config.expectedNonce.trim() : '';
+  if (!expectedNonce) {
+    return { ok: false, reason: 'GOOGLE_NONCE_REQUIRED' };
+  }
+
   const nonce = typeof payload.nonce === 'string' ? payload.nonce : null;
-  if (config.expectedNonce && nonce !== config.expectedNonce) {
+  if (!nonce || nonce !== expectedNonce) {
     return { ok: false, reason: 'GOOGLE_TOKEN_NONCE_MISMATCH' };
   }
 

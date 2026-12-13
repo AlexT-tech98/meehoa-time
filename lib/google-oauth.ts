@@ -89,10 +89,54 @@ export function consumeGoogleOAuthTransaction(expectedState: string): GoogleOAut
   }
 }
 
-export function extractAndStripActivationToken(): string | null {
+export interface InAppBrowserInfo {
+  isInApp: boolean;
+  appName: string | null;
+}
+
+export function detectInAppBrowser(userAgentInput?: string): InAppBrowserInfo {
+  const ua =
+    typeof userAgentInput === 'string'
+      ? userAgentInput
+      : typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string'
+        ? navigator.userAgent
+        : '';
+  if (!ua) return { isInApp: false, appName: null };
+
+  if (/Zalo/i.test(ua)) return { isInApp: true, appName: 'Zalo' };
+  if (/FBAN|FBAV|FB_IAB|Messenger/i.test(ua)) {
+    return { isInApp: true, appName: 'Messenger / Facebook' };
+  }
+  if (/Instagram/i.test(ua)) return { isInApp: true, appName: 'Instagram' };
+  if (/Line\//i.test(ua)) return { isInApp: true, appName: 'Line' };
+  if (/MicroMessenger/i.test(ua)) return { isInApp: true, appName: 'WeChat' };
+  if (/BytedanceWebview|TikTok/i.test(ua)) return { isInApp: true, appName: 'TikTok' };
+  if (/LinkedInApp/i.test(ua)) return { isInApp: true, appName: 'LinkedIn' };
+  if (/Snapchat/i.test(ua)) return { isInApp: true, appName: 'Snapchat' };
+
+  const isIos = /iPhone|iPad|iPod/i.test(ua);
+  const hasAppleWebKit = /AppleWebKit/i.test(ua);
+  const hasIosStandardBrowser = /Safari|CriOS|FxiOS|EdgiOS|OPiOS/i.test(ua);
+  if (isIos && hasAppleWebKit && !hasIosStandardBrowser) {
+    return { isInApp: true, appName: 'ứng dụng nhắn tin' };
+  }
+
+  if (/; wv\)/i.test(ua)) {
+    return { isInApp: true, appName: 'trình duyệt trong ứng dụng' };
+  }
+
+  return { isInApp: false, appName: null };
+}
+
+export function extractAndStripActivationToken(options?: {
+  preserveUrlInInAppBrowser?: boolean;
+  userAgent?: string;
+}): string | null {
   if (typeof window === 'undefined') return null;
   const currentUrl = new URL(window.location.href);
   const tokenFromQuery = currentUrl.searchParams.get('activate')?.trim() ?? '';
+  const preserveInApp = options?.preserveUrlInInAppBrowser ?? true;
+  const inApp = detectInAppBrowser(options?.userAgent).isInApp;
 
   if (tokenFromQuery) {
     try {
@@ -100,8 +144,14 @@ export function extractAndStripActivationToken(): string | null {
     } catch {
       // ignore storage failure
     }
-    currentUrl.searchParams.delete('activate');
-    window.history.replaceState({}, document.title, currentUrl.pathname + currentUrl.search + currentUrl.hash);
+    if (!(preserveInApp && inApp)) {
+      currentUrl.searchParams.delete('activate');
+      window.history.replaceState(
+        {},
+        document.title,
+        currentUrl.pathname + currentUrl.search + currentUrl.hash,
+      );
+    }
     return tokenFromQuery;
   }
 

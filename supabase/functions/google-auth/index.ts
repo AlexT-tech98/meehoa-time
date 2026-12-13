@@ -45,6 +45,14 @@ function parseCsvEnv(value: string | undefined): string[] {
     .filter(Boolean);
 }
 
+function resolveAllowedRedirectUris(): string[] {
+  const configured = parseCsvEnv(Deno.env.get('GOOGLE_OAUTH_REDIRECT_URIS'));
+  if (configured.length > 0) return configured;
+  const portalOrigin = Deno.env.get('EMPLOYEE_PORTAL_ORIGIN')?.trim().replace(/\/+$/, '');
+  if (portalOrigin) return [`${portalOrigin}/`];
+  return ['https://chamcong.meehoasg.com/'];
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: GOOGLE_AUTH_CORS_HEADERS });
@@ -99,9 +107,11 @@ Deno.serve(async (req: Request) => {
   const cfAudiences = parseCsvEnv(Deno.env.get('CF_ACCESS_AUD'));
   const cfCertsUrl = Deno.env.get('CF_ACCESS_CERTS_URL')?.trim() || undefined;
   const cfAllowedEmails = parseCsvEnv(Deno.env.get('CF_ACCESS_ALLOWED_EMAILS'));
+  const allowedRedirectUris = resolveAllowedRedirectUris();
 
   return processGoogleAuthRequest(req, {
     sha256Hex,
+    allowedRedirectUris,
 
     async pruneExpiredRateLimits(cutoffIso: string) {
       await admin.from('login_rate_limits').delete().lt('attempted_at', cutoffIso);
@@ -233,68 +243,47 @@ Deno.serve(async (req: Request) => {
       return data as GoogleLinkRequestRecord;
     },
 
-    async claimActivationLink(input) {
-      const { data: updatedLink, error: linkErr } = await admin
-        .from('staff_activation_links')
-        .update({
-          status: 'used',
-          used_at: input.claimedAtIso,
-          claimed_google_sub: input.googleSub,
-          claimed_google_email: input.googleEmail,
-        })
-        .eq('id', input.linkId)
-        .eq('status', 'active')
-        .gt('expires_at', input.claimedAtIso)
-        .select('id')
-        .maybeSingle();
-
-      if (linkErr || !updatedLink) {
-        return { ok: false, error: 'ACTIVATION_LINK_INVALID_OR_EXPIRED' };
-      }
-
-      const { data: createdReq, error: reqErr } = await admin
+    async findPendingRequestByActivationLinkId(linkId: string) {
+      const { data, error } = await admin
         .from('google_link_requests')
-        .insert({
-          organization_id: input.organizationId,
-          profile_id: input.profileId,
-          activation_link_id: input.linkId,
-          google_sub: input.googleSub,
-          google_email: input.googleEmail,
-          google_name: input.googleName,
-          status: 'pending',
-          requested_at: input.claimedAtIso,
-        })
-        .select('id')
-        .single();
+        .select('id, organization_id, profile_id, google_sub, google_email, status')
+        .eq('activation_link_id', linkId)
+        .eq('status', 'pending')
+        .maybeSingle();
+      if (error || !data) return null;
+      return data as GoogleLinkRequestRecord;
+    },
 
-      if (reqErr || !createdReq) {
-        return { ok: false, error: 'GOOGLE_LINK_REQUEST_CONFLICT' };
+    async claimActivationLink(input) {
+      const { data, error } = await admin.rpc('claim_staff_activation_link', {
+        p_token_hash: input.tokenHash,
+        p_google_sub: input.googleSub,
+        p_google_email: input.googleEmail,
+        p_google_name: input.googleName,
+        p_now: input.claimedAtIso,
+      });
+      if (error || !data || typeof data !== 'object') {
+        return { ok: false, error: error?.message || 'ACTIVATION_CLAIM_FAILED', httpStatus: 500 };
       }
-
-      await admin.from('google_identity_histories').insert({
-        organization_id: input.organizationId,
-        profile_id: input.profileId,
-        action: 'link_claimed',
-        new_google_sub: input.googleSub,
-        new_google_email: input.googleEmail,
-        actor_id: input.profileId,
-        reason: 'Nhân viên xác minh Google qua link kích hoạt 1 lần',
-      });
-
-      await admin.from('audit_logs').insert({
-        organization_id: input.organizationId,
-        actor_id: input.profileId,
-        action: 'google_activation_claimed',
-        entity_type: 'google_link_requests',
-        entity_id: createdReq.id,
-        metadata: {
-          profileId: input.profileId,
-          activationLinkId: input.linkId,
-          googleEmail: input.googleEmail,
-        },
-      });
-
-      return { ok: true, requestId: createdReq.id };
+      const res = data as {
+        ok?: boolean;
+        error?: string;
+        http_status?: number;
+        request_id?: string;
+        already_claimed?: boolean;
+      };
+      if (!res.ok || !res.request_id) {
+        return {
+          ok: false,
+          error: res.error || 'ACTIVATION_CLAIM_FAILED',
+          httpStatus: typeof res.http_status === 'number' ? res.http_status : 409,
+        };
+      }
+      return {
+        ok: true,
+        requestId: res.request_id,
+        alreadyClaimed: Boolean(res.already_claimed),
+      };
     },
 
     async syncProfileGoogleEmail(profileId: string, googleEmail: string) {
@@ -341,16 +330,10 @@ Deno.serve(async (req: Request) => {
 
     async findActiveManagersByApprovedEmail(email: string) {
       const normalized = email.trim().toLowerCase();
-      const { data, error } = await admin
-        .from('profiles')
-        .select(
-          'id, organization_id, employee_code, role, active, google_sub, google_email, approved_manager_email',
-        )
-        .eq('active', true)
-        .in('role', ['owner', 'admin'])
-        .ilike('approved_manager_email', normalized)
-        .limit(2);
-      if (error || !data) return [];
+      const { data, error } = await admin.rpc('find_active_managers_by_approved_email', {
+        p_email: normalized,
+      });
+      if (error || !Array.isArray(data)) return [];
       return data as GoogleAuthProfileRecord[];
     },
 
