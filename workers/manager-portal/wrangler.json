@@ -1,10 +1,27 @@
 {
   "$schema": "../../node_modules/wrangler/config-schema.json",
   "name": "meehoa-time-staging",
-  "compatibility_date": "2026-12-01",
+  "main": "src/index.mjs",
+  "compatibility_date": "2026-12-13",
   "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "vars": {
+    "SUPABASE_URL": "https://kuawjxyzmbdnrrzbadob.supabase.co",
+    "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_0vM4Ok_fwAjMYhp3Y2iGGg_nsvQ8wSy",
+    "CF_ACCESS_ISSUER": "https://ancient-frost-e7e5.cloudflareaccess.com",
+    "CF_ACCESS_AUD": "686ed36b675376a9a5a451e997ba87379e4c7e56297e4df3143a788aca8c48ec"
+  },
   "assets": {
     "directory": "../../dist_static",
-    "not_found_handling": "single-page-application"
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": [
+      "/api/*"
+    ]
   }
 }

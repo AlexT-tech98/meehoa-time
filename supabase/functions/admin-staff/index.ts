@@ -1,4 +1,5 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.116.0';
+import { verifyManagerGrantForSession, type ManagerGrantRecord } from './access-guard.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -126,6 +127,20 @@ Deno.serve(async (req: Request) => {
     .single();
   if (actorError || !actor || !actor.active) return json({ error: 'PROFILE_NOT_ACTIVE' }, 403);
   if (!['owner', 'admin'].includes(actor.role)) return json({ error: 'MANAGER_REQUIRED' }, 403);
+
+  const accessCheck = await verifyManagerGrantForSession(authorization, actor, async (sessionId, userId) => {
+    const { data: grant, error: grantError } = await admin
+      .from('manager_access_grants')
+      .select('session_id, user_id, cf_access_exp, revoked_at')
+      .eq('session_id', sessionId)
+      .eq('user_id', userId)
+      .maybeSingle();
+    if (grantError || !grant) return null;
+    return grant as ManagerGrantRecord;
+  });
+  if (!accessCheck.ok) {
+    return json({ error: accessCheck.error }, accessCheck.status);
+  }
 
   const { data: location } = await admin
     .from('locations')

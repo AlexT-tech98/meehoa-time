@@ -443,45 +443,78 @@ export async function signIn(loginId: string, pass: string) {
 
   const identifier = loginId.trim();
   const employeePortalOnly = isEmployeePortalMode();
-  if (identifier.includes('@')) {
-    if (employeePortalOnly) {
+  if (employeePortalOnly) {
+    if (identifier.includes('@')) {
       throw new Error('EMPLOYEE_CODE_REQUIRED');
     }
-    const { data, error } = await supabase.auth.signInWithPassword({
-      email: normalizeLoginId(identifier),
-      password: pass,
+
+    const { data: loginData, error: loginError } = await supabase.functions.invoke('employee-login', {
+      body: {
+        employeeCode: identifier.toUpperCase(),
+        password: pass,
+        portal: 'employee',
+      },
+    });
+    if (loginError || !loginData?.access_token || !loginData?.refresh_token) {
+      const errCtx = (loginError as { context?: Response } | null)?.context;
+      if (errCtx && typeof errCtx.clone === 'function') {
+        const payload = (await errCtx
+          .clone()
+          .json()
+          .catch(() => null)) as { error?: string } | null;
+        if (payload?.error === 'TOO_MANY_ATTEMPTS' || errCtx.status === 429) {
+          throw new Error('TOO_MANY_ATTEMPTS');
+        }
+        if (payload?.error === 'MANAGER_ACCESS_REQUIRED') {
+          throw new Error('MANAGER_ACCESS_REQUIRED');
+        }
+        if (payload?.error === 'MANAGER_PORTAL_REQUIRED' || errCtx.status === 403) {
+          throw new Error('MANAGER_PORTAL_REQUIRED');
+        }
+      }
+      throw new Error('Invalid login credentials');
+    }
+
+    const { data, error } = await supabase.auth.setSession({
+      access_token: loginData.access_token,
+      refresh_token: loginData.refresh_token,
     });
     if (error) throw error;
     return data;
   }
 
-  const { data: loginData, error: loginError } = await supabase.functions.invoke('employee-login', {
-    body: {
-      employeeCode: identifier.toUpperCase(),
-      password: pass,
-      portal: employeePortalOnly ? 'employee' : 'all',
-    },
+  const loginRes = await fetch('/api/manager-login', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(
+      identifier.includes('@')
+        ? { email: normalizeLoginId(identifier), password: pass }
+        : { employeeCode: identifier.toUpperCase(), password: pass },
+    ),
   });
-  if (loginError || !loginData?.access_token || !loginData?.refresh_token) {
-    const errCtx = (loginError as { context?: Response } | null)?.context;
-    if (errCtx && typeof errCtx.clone === 'function') {
-      const payload = (await errCtx
-        .clone()
-        .json()
-        .catch(() => null)) as { error?: string } | null;
-      if (payload?.error === 'TOO_MANY_ATTEMPTS' || errCtx.status === 429) {
-        throw new Error('TOO_MANY_ATTEMPTS');
-      }
-      if (payload?.error === 'MANAGER_PORTAL_REQUIRED' || errCtx.status === 403) {
-        throw new Error('MANAGER_PORTAL_REQUIRED');
-      }
+  const loginPayload = (await loginRes.json().catch(() => null)) as {
+    access_token?: string;
+    refresh_token?: string;
+    error?: string;
+  } | null;
+
+  if (!loginRes.ok || !loginPayload?.access_token || !loginPayload?.refresh_token) {
+    if (loginPayload?.error === 'TOO_MANY_ATTEMPTS' || loginRes.status === 429) {
+      throw new Error('TOO_MANY_ATTEMPTS');
+    }
+    if (loginPayload?.error === 'MANAGER_PORTAL_REQUIRED') {
+      throw new Error('MANAGER_PORTAL_REQUIRED');
+    }
+    if (loginPayload?.error === 'MANAGER_ACCESS_REQUIRED' || loginRes.status === 403) {
+      throw new Error('MANAGER_ACCESS_REQUIRED');
     }
     throw new Error('Invalid login credentials');
   }
 
   const { data, error } = await supabase.auth.setSession({
-    access_token: loginData.access_token,
-    refresh_token: loginData.refresh_token,
+    access_token: loginPayload.access_token,
+    refresh_token: loginPayload.refresh_token,
   });
   if (error) throw error;
   return data;

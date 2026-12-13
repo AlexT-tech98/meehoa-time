@@ -294,6 +294,10 @@ function formatBusinessError(err: unknown, fallback: string): string {
       'MANAGER_PORTAL_REQUIRED',
       'Cổng này chỉ dành cho tài khoản nhân viên. Quản lý vui lòng đăng nhập ở cổng quản lý.',
     ],
+    [
+      'MANAGER_ACCESS_REQUIRED',
+      'Phiên quản lý yêu cầu xác thực Cloudflare Access hợp lệ qua cổng quản lý.',
+    ],
     ['EMPLOYEE_CODE_REQUIRED', 'Vui lòng nhập mã nhân viên do cửa hàng cấp (không dùng email).'],
     ['DAY_MULTIPLIER_DATES_REQUIRED', 'Vui lòng chọn ít nhất một ngày để áp dụng hệ số.'],
     ['INVALID_DAY_MULTIPLIER', 'Hệ số nhân lương phải lớn hơn 0 và không vượt quá 10×.'],

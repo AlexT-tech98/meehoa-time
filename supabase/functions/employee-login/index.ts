@@ -1,165 +1,164 @@
-import 'jsr:@supabase/functions-js/edge-runtime.d.ts'
-import { createClient } from 'npm:@supabase/supabase-js@2.116.0'
-
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-}
-const jsonHeaders = { ...corsHeaders, 'Content-Type': 'application/json' }
-
-const RATE_WINDOW_SECONDS = 15 * 60
-const MAX_ATTEMPTS_PER_CODE_IP = 5
-const MAX_ATTEMPTS_PER_IP = 10
+import 'jsr:@supabase/functions-js/edge-runtime.d.ts';
+import { createClient } from 'npm:@supabase/supabase-js@2.116.0';
+import {
+  DEFAULT_CF_ACCESS_AUD,
+  DEFAULT_CF_ACCESS_ISSUER,
+  extractJwtSessionId,
+  verifyCloudflareAccessJwt,
+} from './cf-access.ts';
+import { LOGIN_CORS_HEADERS, processEmployeeLogin, type ProfileRecord } from './login-core.ts';
 
 function getManagedKey(envName: string, fallbackName: string): string {
-  const raw = Deno.env.get(envName)
+  const raw = Deno.env.get(envName);
   if (raw) {
     try {
-      const parsed = JSON.parse(raw)
-      const defaultRef = parsed?.default
+      const parsed = JSON.parse(raw) as Record<string, string>;
+      const defaultRef = parsed?.default;
       if (typeof defaultRef === 'string') {
-        const resolved = Deno.env.get(defaultRef)
-        if (resolved) return resolved
-        if (defaultRef.startsWith('sb_') || defaultRef.split('.').length === 3) return defaultRef
+        const resolved = Deno.env.get(defaultRef);
+        if (resolved) return resolved;
+        if (defaultRef.startsWith('sb_') || defaultRef.split('.').length === 3) return defaultRef;
       }
     } catch {
       // use fallback below
     }
   }
-  return Deno.env.get(fallbackName) ?? ''
+  return Deno.env.get(fallbackName) ?? '';
 }
 
-function reply(body: unknown, status = 200, extraHeaders: Record<string, string> = {}) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { ...jsonHeaders, ...extraHeaders },
-  })
-}
-
-async function sha256Hex(value: string): Promise<string> {
-  const bytes = new TextEncoder().encode(value)
-  const digest = await crypto.subtle.digest('SHA-256', bytes)
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('')
-}
-
-function extractClientIp(req: Request): string {
-  return (
-    req.headers.get('cf-connecting-ip') ||
-    req.headers.get('x-real-ip') ||
-    req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
-    'unknown-ip'
-  )
+function parseCsvEnv(value: string | undefined): string[] {
+  if (!value) return [];
+  return value
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
 }
 
 Deno.serve(async (req: Request) => {
-  if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders })
-  if (req.method !== 'POST') return reply({ error: 'INVALID_CREDENTIALS' }, 405)
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: LOGIN_CORS_HEADERS });
 
-  const url = Deno.env.get('SUPABASE_URL') ?? ''
-  const publishableKey = getManagedKey('SUPABASE_PUBLISHABLE_KEYS', 'SUPABASE_ANON_KEY')
-  const secretKey = getManagedKey('SUPABASE_SECRET_KEYS', 'SUPABASE_SERVICE_ROLE_KEY')
-  if (!url || !publishableKey || !secretKey) return reply({ error: 'LOGIN_UNAVAILABLE' }, 503)
-
-  let body: Record<string, unknown>
-  try {
-    body = await req.json()
-  } catch {
-    return reply({ error: 'INVALID_CREDENTIALS' }, 401)
+  const url = Deno.env.get('SUPABASE_URL') ?? '';
+  const publishableKey = getManagedKey('SUPABASE_PUBLISHABLE_KEYS', 'SUPABASE_ANON_KEY');
+  const secretKey = getManagedKey('SUPABASE_SECRET_KEYS', 'SUPABASE_SERVICE_ROLE_KEY');
+  if (!url || !publishableKey || !secretKey) {
+    return new Response(JSON.stringify({ error: 'LOGIN_UNAVAILABLE' }), {
+      status: 503,
+      headers: { ...LOGIN_CORS_HEADERS, 'Content-Type': 'application/json' },
+    });
   }
-
-  const employeeCode = String(body.employeeCode ?? '').trim().toUpperCase()
-  const password = String(body.password ?? '')
-  const portal = String(body.portal ?? '').trim().toLowerCase()
 
   const admin = createClient(url, secretKey, {
     auth: { persistSession: false, autoRefreshToken: false },
-  })
-
-  const ipHash = await sha256Hex(`meehoa-time-login-rl-v1:${extractClientIp(req)}`)
-  const cutoffIso = new Date(Date.now() - RATE_WINDOW_SECONDS * 1000).toISOString()
-
-  await admin.from('login_rate_limits').delete().lt('attempted_at', cutoffIso)
-
-  const { count: codeCount } = await admin
-    .from('login_rate_limits')
-    .select('id', { count: 'exact', head: true })
-    .eq('ip_hash', ipHash)
-    .eq('employee_code', employeeCode || '__INVALID__')
-    .gte('attempted_at', cutoffIso)
-
-  const { count: ipCount } = await admin
-    .from('login_rate_limits')
-    .select('id', { count: 'exact', head: true })
-    .eq('ip_hash', ipHash)
-    .gte('attempted_at', cutoffIso)
-
-  if ((codeCount ?? 0) >= MAX_ATTEMPTS_PER_CODE_IP || (ipCount ?? 0) >= MAX_ATTEMPTS_PER_IP) {
-    return reply(
-      { error: 'TOO_MANY_ATTEMPTS', retryAfterSeconds: RATE_WINDOW_SECONDS },
-      429,
-      { 'Retry-After': String(RATE_WINDOW_SECONDS) },
-    )
-  }
-
-  if (!/^[A-Z0-9_-]{2,20}$/.test(employeeCode) || !password || password.length > 128) {
-    await admin.from('login_rate_limits').insert({
-      ip_hash: ipHash,
-      employee_code: employeeCode || '__INVALID__',
-    })
-    return reply({ error: 'INVALID_CREDENTIALS' }, 401)
-  }
-
-  const { data: profiles, error: profileError } = await admin
-    .from('profiles')
-    .select('id, email, role, active')
-    .eq('employee_code', employeeCode)
-    .eq('active', true)
-    .limit(2)
-
-  if (profileError || !profiles || profiles.length !== 1 || !profiles[0].email) {
-    await admin.from('login_rate_limits').insert({
-      ip_hash: ipHash,
-      employee_code: employeeCode,
-    })
-    return reply({ error: 'INVALID_CREDENTIALS' }, 401)
-  }
-
-  if (portal === 'employee' && profiles[0].role !== 'employee') {
-    await admin.from('login_rate_limits').insert({
-      ip_hash: ipHash,
-      employee_code: employeeCode,
-    })
-    return reply({ error: 'MANAGER_PORTAL_REQUIRED' }, 403)
-  }
-
+  });
   const authClient = createClient(url, publishableKey, {
     auth: { persistSession: false, autoRefreshToken: false },
-  })
-  const { data, error } = await authClient.auth.signInWithPassword({
-    email: profiles[0].email,
-    password,
-  })
+  });
 
-  if (error || !data.session || data.user.id !== profiles[0].id) {
-    await admin.from('login_rate_limits').insert({
-      ip_hash: ipHash,
-      employee_code: employeeCode,
-    })
-    return reply({ error: 'INVALID_CREDENTIALS' }, 401)
-  }
+  const cfIssuer = Deno.env.get('CF_ACCESS_ISSUER')?.trim() || DEFAULT_CF_ACCESS_ISSUER;
+  const cfAudiences = parseCsvEnv(Deno.env.get('CF_ACCESS_AUD'));
+  const cfCertsUrl = Deno.env.get('CF_ACCESS_CERTS_URL')?.trim() || undefined;
+  const cfAllowedEmails = parseCsvEnv(Deno.env.get('CF_ACCESS_ALLOWED_EMAILS'));
 
-  await admin
-    .from('login_rate_limits')
-    .delete()
-    .eq('ip_hash', ipHash)
-    .eq('employee_code', employeeCode)
+  return processEmployeeLogin(req, {
+    async pruneExpiredRateLimits(cutoffIso: string) {
+      await admin.from('login_rate_limits').delete().lt('attempted_at', cutoffIso);
+    },
 
-  return reply({
-    access_token: data.session.access_token,
-    refresh_token: data.session.refresh_token,
-    expires_at: data.session.expires_at,
-  })
-})
+    async countRateLimits(ipHash: string, rateKey: string, cutoffIso: string) {
+      const { count: codeCount } = await admin
+        .from('login_rate_limits')
+        .select('id', { count: 'exact', head: true })
+        .eq('ip_hash', ipHash)
+        .eq('employee_code', rateKey)
+        .gte('attempted_at', cutoffIso);
+
+      const { count: ipCount } = await admin
+        .from('login_rate_limits')
+        .select('id', { count: 'exact', head: true })
+        .eq('ip_hash', ipHash)
+        .gte('attempted_at', cutoffIso);
+
+      return { codeCount: codeCount ?? 0, ipCount: ipCount ?? 0 };
+    },
+
+    async recordRateLimitAttempt(ipHash: string, rateKey: string) {
+      await admin.from('login_rate_limits').insert({
+        ip_hash: ipHash,
+        employee_code: rateKey,
+      });
+    },
+
+    async clearRateLimitAttempts(ipHash: string, rateKey: string) {
+      await admin
+        .from('login_rate_limits')
+        .delete()
+        .eq('ip_hash', ipHash)
+        .eq('employee_code', rateKey);
+    },
+
+    async findActiveProfile({ employeeCode, email }) {
+      let query = admin
+        .from('profiles')
+        .select('id, organization_id, employee_code, email, role, active')
+        .eq('active', true)
+        .limit(2);
+
+      if (employeeCode) {
+        query = query.eq('employee_code', employeeCode);
+      } else if (email) {
+        query = query.eq('email', email);
+      } else {
+        return null;
+      }
+
+      const { data, error } = await query;
+      if (error || !data || data.length !== 1) return null;
+      return data[0] as ProfileRecord;
+    },
+
+    async verifyAccessJwt(token: string) {
+      return verifyCloudflareAccessJwt(token, {
+        issuer: cfIssuer,
+        audiences: cfAudiences.length > 0 ? cfAudiences : [DEFAULT_CF_ACCESS_AUD],
+        certsUrl: cfCertsUrl,
+        allowedEmails: cfAllowedEmails.length > 0 ? cfAllowedEmails : undefined,
+      });
+    },
+
+    async signInWithPassword(email: string, password: string) {
+      const { data, error } = await authClient.auth.signInWithPassword({ email, password });
+      if (error || !data.session || !data.user) return null;
+      return {
+        userId: data.user.id,
+        accessToken: data.session.access_token,
+        refreshToken: data.session.refresh_token,
+        expiresAt: data.session.expires_at,
+      };
+    },
+
+    extractSessionId(accessToken: string, expectedUserId: string) {
+      return extractJwtSessionId(accessToken, expectedUserId);
+    },
+
+    async recordManagerAccessGrant(grant) {
+      const nowIso = new Date().toISOString();
+      await admin.from('manager_access_grants').delete().lt('cf_access_exp', nowIso);
+
+      const { error } = await admin.from('manager_access_grants').upsert(
+        {
+          session_id: grant.sessionId,
+          user_id: grant.userId,
+          organization_id: grant.organizationId,
+          cf_access_sub: grant.cfAccessSub,
+          cf_access_email: grant.cfAccessEmail,
+          cf_access_aud: grant.cfAccessAud,
+          cf_access_exp: grant.cfAccessExpIso,
+          granted_at: nowIso,
+          revoked_at: null,
+        },
+        { onConflict: 'session_id' },
+      );
+      return !error;
+    },
+  });
+});

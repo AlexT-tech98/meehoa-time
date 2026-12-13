@@ -17,14 +17,18 @@ function parseArgs(argv) {
 }
 
 function readGitInfo(repoRoot) {
-  const envSha = (process.env.GITHUB_SHA || '').slice(0, 7);
+  const fullEnvSha = process.env.GITHUB_SHA || '';
+  const envSha = fullEnvSha.slice(0, 7);
   const envRef = process.env.GITHUB_REF_NAME || '';
   try {
-    const gitSha = envSha || execSync('git rev-parse --short HEAD', { cwd: repoRoot, encoding: 'utf8' }).trim();
+    const gitCommit =
+      fullEnvSha || execSync('git rev-parse HEAD', { cwd: repoRoot, encoding: 'utf8' }).trim();
+    const gitSha =
+      envSha || execSync('git rev-parse --short HEAD', { cwd: repoRoot, encoding: 'utf8' }).trim();
     const branch = envRef || execSync('git branch --show-current', { cwd: repoRoot, encoding: 'utf8' }).trim();
-    return { gitSha, branch };
+    return { gitSha, gitCommit, branch };
   } catch {
-    return { gitSha: envSha || 'unknown', branch: envRef || 'unknown' };
+    return { gitSha: envSha || 'unknown', gitCommit: fullEnvSha || 'unknown', branch: envRef || 'unknown' };
   }
 }
 
@@ -57,7 +61,7 @@ if (process.env.VITE_NOINDEX === '1') {
   fs.writeFileSync(path.join(outDir, '_headers'), '/*\n  X-Robots-Tag: noindex, nofollow\n', 'utf8');
 }
 
-const { gitSha, branch } = readGitInfo(repoRoot);
+const { gitSha, gitCommit, branch } = readGitInfo(repoRoot);
 const releaseMeta = {
   portal,
   releaseStandard: portal === 'employee' ? 'cloudflare-worker-employee-portal' : 'cloudflare-worker-manager-portal',
@@ -67,6 +71,7 @@ const releaseMeta = {
       : 'workers/manager-portal/wrangler.json',
   branch,
   gitSha,
+  gitCommit,
   builtAt: new Date().toISOString(),
 };
 fs.writeFileSync(path.join(outDir, 'release-meta.json'), JSON.stringify(releaseMeta, null, 2) + '\n', 'utf8');
